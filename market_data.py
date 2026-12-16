@@ -13,6 +13,7 @@ from config import (
     FINVIZ_URL,
     HEADERS,
     KNOWN_TICKER_META,
+    TICKER_TO_EUR_XETRA,
     YAHOO_SEARCH_URL,
 )
 
@@ -103,10 +104,6 @@ def get_currency_rate(from_curr: str, to_curr: str = "EUR") -> float:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_historical_prices_and_fx(tickers_tuple: tuple[str, ...], start_date_str: str) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
-    """
-    Gevectoriseerde batch-download van ALLE aandelenkoersen én historische FX-koersen naar EUR.
-    Elimineert statische FX-vertekening en is ~10x sneller dan losse loops.
-    """
     tickers = [t for t in dict.fromkeys(tickers_tuple) if t]
     if not tickers:
         return pd.DataFrame(), {}
@@ -153,7 +150,6 @@ def fetch_historical_prices_and_fx(tickers_tuple: tuple[str, ...], start_date_st
     end_ts = pd.Timestamp(datetime.now().date())
     full_idx = pd.date_range(start=start_ts, end=end_ts, freq="D")
 
-    # Historische FX-reeksen (1 eenheid vreemde valuta uitgedrukt in EUR)
     fx_to_eur: dict[str, pd.Series] = {"EUR": pd.Series(1.0, index=full_idx)}
     for c in currencies:
         if c == "EUR":
@@ -166,14 +162,12 @@ def fetch_historical_prices_and_fx(tickers_tuple: tuple[str, ...], start_date_st
         else:
             fx_to_eur[c] = pd.Series(get_currency_rate(c, "EUR"), index=full_idx)
 
-    # Historische slotkoersen omgerekend naar EUR op de historische wisselkoers van elke dag
     eur_prices = {}
     for t in tickers:
         s_p = _extract_close(t)
         if s_p is None or s_p.empty:
             continue
         c = infer_currency_from_ticker(t)
-        # London stocks kunnen in GBp (pence) noteren
         if c == "GBP" and float(s_p.iloc[-1]) > 500:
             s_p = s_p / 100.0
         aligned_p = s_p.reindex(full_idx).ffill().bfill()
@@ -183,7 +177,7 @@ def fetch_historical_prices_and_fx(tickers_tuple: tuple[str, ...], start_date_st
 
 
 # =====================================================================
-# 2. BATCH LIVE QUOTES, DIVIDENDEN & AANKOMENDE EARNINGS
+# 2. BATCH LIVE QUOTES (MET OPTIONELE XETRA/EUR-VOORKEUR + FALLBACK)
 # =====================================================================
 def _calc_div_cagr(divs: pd.Series) -> float:
     try:
@@ -201,7 +195,33 @@ def _calc_div_cagr(divs: pd.Series) -> float:
     return 0.0
 
 
-def _fetch_single_quote(ticker: str) -> dict | None:
+def _try_fetch_xetra_eur_quote(eur_ticker: str) -> tuple[float | None, float | None]:
+    """Haalt directe Europese EUR-koers op (zoals Trade Republic / Xetra) met strikte versheidscheck."""
+    try:
+        tk_eu = yf.Ticker(eur_ticker)
+        fi = tk_eu.fast_info
+        p = getattr(fi, "last_price", None)
+        prev = getattr(fi, "previous_close", None)
+        curr = getattr(fi, "currency", None)
+        if p and float(p) > 0 and (curr is None or str(curr).upper() == "EUR"):
+            return float(p), float(prev) if prev else float(p)
+        h = tk_eu.history(period="5d")
+        if h is not None and not h.empty:
+            last_dt = h.index[-1]
+            if getattr(last_dt, "tzinfo", None) is not None:
+                last_dt = last_dt.tz_localize(None)
+            # Alleen accepteren als de Duitse notering recent verhandeld is (max 4 dagen oud)
+            if (datetime.now() - last_dt.to_pydatetime()).days <= 4:
+                p_h = float(h["Close"].iloc[-1])
+                prev_h = float(h["Close"].iloc[-2]) if len(h) > 1 else p_h
+                if p_h > 0:
+                    return p_h, prev_h
+    except Exception:
+        pass
+    return None, None
+
+
+def _fetch_single_quote(ticker: str, prefer_eur_xetra: bool = True) -> dict | None:
     try:
         tk = yf.Ticker(ticker)
         info = {}
@@ -250,13 +270,23 @@ def _fetch_single_quote(ticker: str) -> dict | None:
         eur_rate = get_currency_rate(raw_curr, "EUR")
         price_eur = float(price) * eur_rate
         prev_eur = float(prev_close) * eur_rate if prev_close else price_eur
-        day_pct = ((float(price) - float(prev_close)) / float(prev_close) * 100.0) if (prev_close and float(prev_close) > 0) else 0.0
+        quote_source = ticker
+
+        # Optioneel: pak directe Xetra EUR-koers als die binnen realistische bandbreedte (±12%) van US×FX ligt
+        if prefer_eur_xetra and raw_curr != "EUR" and ticker in TICKER_TO_EUR_XETRA:
+            eu_sym = TICKER_TO_EUR_XETRA[ticker]
+            eu_p, eu_prev = _try_fetch_xetra_eur_quote(eu_sym)
+            if eu_p and price_eur > 0 and (0.88 <= (eu_p / price_eur) <= 1.12):
+                price_eur = eu_p
+                prev_eur = eu_prev if eu_prev else eu_p
+                quote_source = eu_sym
+
+        day_pct = ((price_eur - prev_eur) / prev_eur * 100.0) if (prev_eur and prev_eur > 0) else 0.0
 
         known = KNOWN_TICKER_META.get(ticker, {})
         is_etf = ("ETF" in str(info.get("quoteType", "")).upper()) or (known.get("type") == "ETF")
         sec, cnt = resolve_sector_country(ticker, info, is_etf=is_etf)
 
-        # Dividenden (laatste 12 mnd + 3J groei)
         div_months, div_cagr = [], 0.0
         try:
             divs = tk.dividends
@@ -273,7 +303,6 @@ def _fetch_single_quote(ticker: str) -> dict | None:
         except Exception:
             pass
 
-        # Aankomende earnings-datum (voor event-kalender)
         next_earnings = None
         if not is_etf:
             try:
@@ -296,6 +325,7 @@ def _fetch_single_quote(ticker: str) -> dict | None:
 
         return {
             "ticker": ticker,
+            "quote_source": quote_source,
             "name": info.get("shortName") or info.get("longName") or known.get("name") or ticker,
             "long_name": info.get("longName") or info.get("shortName") or known.get("name") or ticker,
             "type": "ETF" if is_etf else "Aandeel",
@@ -320,13 +350,13 @@ def _fetch_single_quote(ticker: str) -> dict | None:
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_batch_quotes(tickers_tuple: tuple[str, ...]) -> dict[str, dict | None]:
+def fetch_batch_quotes(tickers_tuple: tuple[str, ...], prefer_eur_xetra: bool = True) -> dict[str, dict | None]:
     results: dict[str, dict | None] = {}
     unique = tuple(dict.fromkeys(tickers_tuple))
     if not unique:
         return results
     with ThreadPoolExecutor(max_workers=min(8, len(unique))) as ex:
-        futs = {ex.submit(_fetch_single_quote, t): t for t in unique}
+        futs = {ex.submit(_fetch_single_quote, t, prefer_eur_xetra): t for t in unique}
         for f in as_completed(futs):
             t = futs[f]
             try:
@@ -341,7 +371,6 @@ def fetch_batch_quotes(tickers_tuple: tuple[str, ...]) -> dict[str, dict | None]
 # =====================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_finviz_data(ticker: str) -> dict:
-    """Betrouwbare Finviz-fallback voor Amerikaanse tickers en Europese ADR's."""
     clean_t = resolve_us_equivalent(ticker)
     if not clean_t:
         return {}
@@ -392,7 +421,6 @@ def _stmt_series(df: pd.DataFrame | None, candidates: list[str]) -> list[float]:
 
 
 def _cagr_from_stmt(vals_desc: list[float]) -> float | None:
-    """Jaarrekeningen in yfinance staan nieuwste-eerst; berekent 3J (of 2J) CAGR in %."""
     if len(vals_desc) < 2:
         return None
     latest = vals_desc[0]
@@ -405,10 +433,6 @@ def _cagr_from_stmt(vals_desc: list[float]) -> float | None:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_fundamentals(ticker: str) -> dict:
-    """
-    Haalt een complete set kwaliteits-, balans-, groei- en waarderingsdata op
-    met 4-laags fallback: Yahoo Info -> US ADR -> Yahoo Jaarrekeningen -> Finviz.
-    """
     tk = yf.Ticker(ticker)
     us_eq = resolve_us_equivalent(ticker)
     info = {}
@@ -435,7 +459,6 @@ def fetch_fundamentals(ticker: str) -> dict:
     info["currency"] = curr
     info["currentPrice"] = float(price) if price else 0.0
 
-    # Laag 2: US ADR / equivalent info als aanvulling (met schaling voor per-share velden)
     us_tk = yf.Ticker(us_eq) if (us_eq and us_eq != ticker) else None
     if us_tk is not None:
         try:
@@ -457,7 +480,6 @@ def fetch_fundamentals(ticker: str) -> dict:
         except Exception:
             pass
 
-    # Laag 3: Jaarrekeningen (voor ROIC, FCF, Net Debt/EBITDA, Interest Coverage, 3J CAGR)
     stmt_src_tk = tk
     inc = bal = cf = None
     try:
@@ -489,10 +511,8 @@ def fetch_fundamentals(ticker: str) -> dict:
         if ocf and capex:
             fcf_list = [ocf[i] - abs(capex[i]) for i in range(min(len(ocf), len(capex)))]
 
-    # Laag 4: Finviz fallback
     fv = fetch_finviz_data(ticker)
 
-    # Combineer naar zuivere metrics met bronvermelding
     rev_0 = rev_list[0] if rev_list else None
     net_0 = net_inc_list[0] if net_inc_list else None
     ebit_0 = ebit_list[0] if ebit_list else None
@@ -503,7 +523,6 @@ def fetch_fundamentals(ticker: str) -> dict:
     fcf_0 = fcf_list[0] if fcf_list else info.get("freeCashflow")
     mcap = info.get("marketCap")
 
-    # Valutacorrectie als stmt uit US ADR kwam maar mcap in andere valuta staat
     if stmt_src_tk is us_tk and us_tk is not None:
         try:
             us_mcap = (us_tk.info or {}).get("marketCap")
@@ -512,7 +531,6 @@ def fetch_fundamentals(ticker: str) -> dict:
         except Exception:
             pass
 
-    # ROIC berekenen uit jaarrekening, met Finviz ROI als fallback
     roic_val, roic_src = None, "N/A"
     if ebit_0 is not None and eq_0 is not None:
         eff_tax = 0.21
@@ -525,7 +543,6 @@ def fetch_fundamentals(ticker: str) -> dict:
     if roic_val is None and fv.get("roic") is not None:
         roic_val, roic_src = round(float(fv["roic"]), 1), "Finviz"
 
-    # FCF Margin & FCF Yield
     fcf_margin_val, fcf_margin_src = None, "N/A"
     if fcf_0 is not None and rev_0 and rev_0 > 0:
         fcf_margin_val, fcf_margin_src = round((fcf_0 / rev_0) * 100.0, 1), "Jaarrekening"
@@ -536,17 +553,14 @@ def fetch_fundamentals(ticker: str) -> dict:
     elif fv.get("p_fcf") and float(fv["p_fcf"]) > 0:
         fcf_yield_val, fcf_yield_src = round(100.0 / float(fv["p_fcf"]), 2), "Finviz"
 
-    # Net Debt / EBITDA
     nd_ebitda_val, nd_ebitda_src = None, "N/A"
     if debt_0 is not None and cash_0 is not None and ebitda_0 and float(ebitda_0) > 0:
         nd_ebitda_val, nd_ebitda_src = round((float(debt_0) - float(cash_0)) / float(ebitda_0), 2), "Jaarrekening"
 
-    # Interest Coverage
     int_cov_val, int_cov_src = None, "N/A"
     if ebit_0 is not None and int_exp_list and abs(int_exp_list[0]) > 0:
         int_cov_val, int_cov_src = round(ebit_0 / abs(int_exp_list[0]), 1), "Jaarrekening"
 
-    # Klassieke fallback-ratio's (Yahoo -> Jaarrekening -> Finviz)
     def _pick(yf_val, stmt_val, fv_val, pct=False, scale_de=False):
         if yf_val is not None:
             v = float(yf_val)

@@ -10,22 +10,18 @@ from config import ETF_LOOKTHROUGH, KNOWN_TICKER_META
 # 1. AVERAGE COST BASIS (1-OP-1 MET TRADE REPUBLIC BUY-IN & MAX %)
 # =====================================================================
 def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | None], include_fees: bool = True) -> dict:
-    """
-    Speelt het volledige transactie-grootboek chronologisch af met Average Cost Basis (ACB).
-    Berekent zowel:
-      - Openstaande Inleg (Buy-in * Aantal) & Ongerealiseerde Winst % (TR positie-niveau)
-      - Netto Eigen Inleg (Totale aankopen - verkopen) & Cumulatief Totaalrendement % (TR Max-niveau)
-      - Detectie van posities zonder live koers (om waardeverschillen direct op te sporen)
-    """
     ledgers: dict[str, dict] = {}
     dca_monthly: dict[str, dict[str, float]] = {}
 
     for tx in sorted(transactions, key=lambda x: (x["date"], x.get("id", 0))):
-        t = tx["ticker"]
         tt = tx["tx_type"]
+        if tt == "MIGRATION":
+            continue
+        t = tx["ticker"]
         shares = float(tx.get("shares", 0.0))
         amt = float(tx.get("amount_eur", 0.0))
         fee = float(tx.get("fee_eur", 0.0)) if include_fees else 0.0
+        tax = float(tx.get("tax_eur", 0.0))
         a_cls = tx.get("asset_class", "STOCK")
         dt = tx["date"]
 
@@ -39,7 +35,8 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
                 "total_bought_eur": 0.0,
                 "total_sold_eur": 0.0,
                 "realized_pnl_eur": 0.0,
-                "dividends_eur": 0.0,
+                "dividends_gross_eur": 0.0,
+                "dividends_net_eur": 0.0,
                 "first_buy_date": dt,
             }
 
@@ -73,9 +70,10 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
                 L["cost_basis_eur"] = 0.0
 
         elif tt == "DIVIDEND":
-            L["dividends_eur"] += abs(amt)
+            L["dividends_gross_eur"] += abs(amt)
+            L["dividends_net_eur"] += max(0.0, abs(amt) - abs(tax))
 
-        elif tt in ("SPLIT", "REVERSE_SPLIT", "MIGRATION"):
+        elif tt in ("SPLIT", "REVERSE_SPLIT"):
             L["shares"] = max(0.0, L["shares"] + shares)
 
     active_rows = []
@@ -83,6 +81,7 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
     closed_realized_eur = 0.0
     total_realized_eur = 0.0
     total_dividends_eur = 0.0
+    total_dividends_gross_eur = 0.0
     total_val_eur = 0.0
     total_open_cost_eur = 0.0
     total_net_invested_eur = 0.0
@@ -95,11 +94,12 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
         q = quotes.get(t) or {}
         is_etf = (L["asset_class"] == "FUND") or (q.get("type") == "ETF") or (KNOWN_TICKER_META.get(t, {}).get("type") == "ETF")
         total_realized_eur += L["realized_pnl_eur"]
-        total_dividends_eur += L["dividends_eur"]
+        total_dividends_eur += L["dividends_net_eur"]
+        total_dividends_gross_eur += L["dividends_gross_eur"]
         total_net_invested_eur += (L["total_bought_eur"] - L["total_sold_eur"])
 
         if L["shares"] <= 1e-5:
-            closed_realized_eur += L["realized_pnl_eur"] + L["dividends_eur"]
+            closed_realized_eur += L["realized_pnl_eur"] + L["dividends_net_eur"]
             continue
 
         price_eur = float(q.get("live_price_eur", 0.0))
@@ -112,7 +112,7 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
         avg_buy_in = open_cost / L["shares"] if L["shares"] > 0 else 0.0
         unrealized_eur = val_eur - open_cost
         unrealized_pct = (unrealized_eur / open_cost * 100.0) if open_cost > 0 else 0.0
-        total_pnl_eur = unrealized_eur + L["realized_pnl_eur"] + L["dividends_eur"]
+        total_pnl_eur = unrealized_eur + L["realized_pnl_eur"] + L["dividends_net_eur"]
         day_eur = (price_eur - prev_eur) * L["shares"]
 
         eur_rate = float(q.get("eur_rate", 1.0))
@@ -157,7 +157,7 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
             "TR Koerswinst (€)": round(unrealized_eur, 2),
             "TR Winst (%)": round(unrealized_pct, 2),
             "Gerealiseerd (€)": round(L["realized_pnl_eur"], 2),
-            "Ontv. Div (€)": round(L["dividends_eur"], 2),
+            "Ontv. Div (€)": round(L["dividends_net_eur"], 2),
             "Totaal P&L (€)": round(total_pnl_eur, 2),
             "Dag %": float(q.get("day_change_pct", 0.0)),
             "Dag (€)": round(day_eur, 2),
@@ -175,7 +175,6 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
 
     total_unrealized_eur = total_val_eur - total_open_cost_eur
     total_wealth_gain_eur = total_unrealized_eur + total_realized_eur + total_dividends_eur
-    # TR-Max cumulatief totaalrendement op netto eigen ingelegd geld (excl. herbelegde winst in de noemer)
     denom_net = total_net_invested_eur if total_net_invested_eur > 100 else total_open_cost_eur
     total_cum_return_pct = (total_wealth_gain_eur / denom_net * 100.0) if denom_net > 0 else 0.0
 
@@ -189,6 +188,7 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
         "total_realized_eur": total_realized_eur,
         "closed_realized_eur": closed_realized_eur,
         "total_dividends_eur": total_dividends_eur,
+        "total_dividends_gross_eur": total_dividends_gross_eur,
         "total_wealth_gain_eur": total_wealth_gain_eur,
         "total_cum_return_pct": round(total_cum_return_pct, 2),
         "total_day_eur": total_day_eur,
@@ -202,30 +202,12 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
 # =====================================================================
 # 2. XIRR (MONEY-WEIGHTED RETURN)
 # =====================================================================
-def compute_xirr(transactions: list[dict], current_value_eur: float, include_fees: bool = True) -> float | None:
-    """Berekent geannualiseerd persoonlijk rendement (XIRR) via robuuste bisectie."""
-    if not transactions or current_value_eur <= 0:
+def solve_xirr_from_flows(flows: list[tuple[date, float]]) -> float | None:
+    if len(flows) < 2:
         return None
-
-    flows: list[tuple[date, float]] = []
-    for tx in transactions:
-        tt = tx["tx_type"]
-        amt = float(tx.get("amount_eur", 0.0))
-        fee = float(tx.get("fee_eur", 0.0)) if include_fees else 0.0
-        dt = tx["date"]
-        if tt == "BUY" and amt > 0:
-            flows.append((dt, -(amt + fee)))
-        elif tt == "SELL" and amt > 0:
-            flows.append((dt, max(0.0, amt - fee)))
-        elif tt == "DIVIDEND" and amt > 0:
-            flows.append((dt, amt))
-
-    if not flows:
-        return None
-    today = date.today()
-    flows.append((today, float(current_value_eur)))
     t0 = min(f[0] for f in flows)
-    if (today - t0).days < 14:
+    t_end = max(f[0] for f in flows)
+    if (t_end - t0).days < 14:
         return None
 
     def _npv(rate: float) -> float:
@@ -252,9 +234,90 @@ def compute_xirr(transactions: list[dict], current_value_eur: float, include_fee
     return round(((lo + hi) / 2.0) * 100.0, 2)
 
 
+def compute_xirr(transactions: list[dict], current_value_eur: float, include_fees: bool = True) -> float | None:
+    if not transactions or current_value_eur <= 0:
+        return None
+
+    flows: list[tuple[date, float]] = []
+    for tx in transactions:
+        tt = tx["tx_type"]
+        amt = float(tx.get("amount_eur", 0.0))
+        fee = float(tx.get("fee_eur", 0.0)) if include_fees else 0.0
+        tax = float(tx.get("tax_eur", 0.0))
+        dt = tx["date"]
+        if tt == "BUY" and amt > 0:
+            flows.append((dt, -(amt + fee)))
+        elif tt == "SELL" and amt > 0:
+            flows.append((dt, max(0.0, amt - fee)))
+        elif tt == "DIVIDEND" and amt > 0:
+            flows.append((dt, max(0.0, amt - tax)))
+
+    if not flows:
+        return None
+    flows.append((date.today(), float(current_value_eur)))
+    return solve_xirr_from_flows(flows)
+
+
 # =====================================================================
-# 3. ZUIVERE HISTORISCHE TWR, DCA-BENCHMARK & RISICOMETRIEKEN
+# 3. SPLIT-GECORRIGEERDE TWR (MODIFIED DIETZ), DCA-BENCHMARK & XIRR
 # =====================================================================
+def _split_adjust_transactions_for_yahoo(transactions: list[dict]) -> list[dict]:
+    """
+    Normaliseert pre-split aandelen naar post-split aandelen zodat aantallen 1-op-1
+    aansluiten op de split-adjusted historische slotkoersen van Yahoo Finance
+    (voorkomt o.a. de 15:1 Luminar reverse-split vertekening).
+    """
+    by_ticker: dict[str, list[dict]] = {}
+    for tx in transactions:
+        if tx["tx_type"] == "MIGRATION":
+            continue
+        by_ticker.setdefault(tx["ticker"], []).append(dict(tx))
+
+    adjusted: list[dict] = []
+    for ticker, txs in by_ticker.items():
+        txs.sort(key=lambda x: (x["date"], x.get("id", 0)))
+        split_dates: dict[date, float] = {}
+        for tx in txs:
+            if tx["tx_type"] in ("SPLIT", "REVERSE_SPLIT"):
+                split_dates[tx["date"]] = split_dates.get(tx["date"], 0.0) + float(tx.get("shares", 0.0))
+
+        if not split_dates:
+            adjusted.extend(txs)
+            continue
+
+        # Bepaal exacte split-ratio per splitdatum
+        running_sh = 0.0
+        ratios: list[tuple[date, float]] = []
+        unique_days = sorted({tx["date"] for tx in txs})
+        for d in unique_days:
+            for tx in txs:
+                if tx["date"] != d or tx["tx_type"] in ("SPLIT", "REVERSE_SPLIT"):
+                    continue
+                if tx["tx_type"] == "BUY":
+                    running_sh += abs(float(tx.get("shares", 0.0)))
+                elif tx["tx_type"] == "SELL":
+                    running_sh = max(0.0, running_sh - abs(float(tx.get("shares", 0.0))))
+            if d in split_dates:
+                new_sh = max(0.0, running_sh + split_dates[d])
+                if running_sh > 1e-6 and new_sh > 1e-6:
+                    ratios.append((d, new_sh / running_sh))
+                running_sh = new_sh
+
+        for tx in txs:
+            if tx["tx_type"] in ("SPLIT", "REVERSE_SPLIT"):
+                continue
+            if tx["tx_type"] in ("BUY", "SELL"):
+                sh = float(tx.get("shares", 0.0))
+                for sp_d, ratio in ratios:
+                    if tx["date"] < sp_d:
+                        sh *= ratio
+                tx["shares"] = sh
+            adjusted.append(tx)
+
+    adjusted.sort(key=lambda x: (x["date"], x.get("id", 0)))
+    return adjusted
+
+
 def compute_historical_performance_and_benchmark(
     transactions: list[dict],
     hist_eur_df: pd.DataFrame,
@@ -265,8 +328,9 @@ def compute_historical_performance_and_benchmark(
     if not transactions or hist_eur_df.empty or benchmark_ticker not in hist_eur_df.columns:
         return None
 
+    clean_tx = _split_adjust_transactions_for_yahoo(transactions)
     scoped_tx = [
-        t for t in transactions
+        t for t in clean_tx
         if (scope == "ALL") or (scope == "STOCKS_ONLY" and t.get("asset_class") != "FUND")
     ]
     if not scoped_tx:
@@ -277,10 +341,7 @@ def compute_historical_performance_and_benchmark(
     tx_by_day: dict[pd.Timestamp, list[dict]] = {}
     for tx in scoped_tx:
         ts = pd.Timestamp(tx["date"])
-        if ts < idx[0]:
-            ts = idx[0]
-        elif ts > idx[-1]:
-            ts = idx[-1]
+        ts = idx[0] if ts < idx[0] else (idx[-1] if ts > idx[-1] else ts)
         tx_by_day.setdefault(ts, []).append(tx)
 
     holdings: dict[str, float] = {}
@@ -288,6 +349,10 @@ def compute_historical_performance_and_benchmark(
     cum_div = 0.0
     cum_net_invested = 0.0
     bm_units = 0.0
+
+    # Kasstromen voor eerlijke 1-op-1 XIRR vergelijking (Jouw XIRR vs. DCA Benchmark XIRR)
+    port_xirr_flows: list[tuple[date, float]] = []
+    bm_xirr_flows: list[tuple[date, float]] = []
 
     dates, port_vals, bm_vals, net_inlegs, daily_twr_rets = [], [], [], [], []
     prev_total_val = 0.0
@@ -301,24 +366,34 @@ def compute_historical_performance_and_benchmark(
             tt = tx["tx_type"]
             sh = float(tx.get("shares", 0.0))
             amt = float(tx.get("amount_eur", 0.0))
+            fee = float(tx.get("fee_eur", 0.0))
+            tax = float(tx.get("tax_eur", 0.0))
+            tx_dt = tx["date"]
+
             if tt == "BUY":
+                cost = amt + fee
                 holdings[t] = holdings.get(t, 0.0) + abs(sh)
-                fallback_cost[t] = fallback_cost.get(t, 0.0) + amt
-                ext_cf_today += amt
-                cum_net_invested += amt
+                fallback_cost[t] = fallback_cost.get(t, 0.0) + cost
+                ext_cf_today += cost
+                cum_net_invested += cost
+                port_xirr_flows.append((tx_dt, -cost))
+                bm_xirr_flows.append((tx_dt, -cost))
                 if bm_p > 0:
-                    bm_units += amt / bm_p
+                    bm_units += cost / bm_p
             elif tt == "SELL":
+                proc = max(0.0, amt - fee)
                 holdings[t] = max(0.0, holdings.get(t, 0.0) - abs(sh))
-                fallback_cost[t] = max(0.0, fallback_cost.get(t, 0.0) - amt)
-                ext_cf_today -= amt
-                cum_net_invested -= amt
+                fallback_cost[t] = max(0.0, fallback_cost.get(t, 0.0) - proc)
+                ext_cf_today -= proc
+                cum_net_invested -= proc
+                port_xirr_flows.append((tx_dt, proc))
+                bm_xirr_flows.append((tx_dt, proc))
                 if bm_p > 0:
-                    bm_units = max(0.0, bm_units - (amt / bm_p))
+                    bm_units = max(0.0, bm_units - (proc / bm_p))
             elif tt == "DIVIDEND":
-                cum_div += abs(amt)
-            elif tt in ("SPLIT", "REVERSE_SPLIT", "MIGRATION"):
-                holdings[t] = max(0.0, holdings.get(t, 0.0) + sh)
+                net_div = max(0.0, abs(amt) - abs(tax))
+                cum_div += net_div
+                port_xirr_flows.append((tx_dt, net_div))
 
         pv = 0.0
         for t, qty in holdings.items():
@@ -330,9 +405,12 @@ def compute_historical_performance_and_benchmark(
                 pv += fallback_cost.get(t, 0.0)
 
         total_wealth_d = pv + cum_div
-        if prev_total_val > 50.0:
-            r_d = ((total_wealth_d - ext_cf_today) / prev_total_val) - 1.0
-            if -0.25 < r_d < 0.25:
+
+        # Modified Dietz dagrendement: voorkomt vertekening op dagen met grote stortingen
+        denom = prev_total_val + (0.5 * ext_cf_today)
+        if prev_total_val > 250.0 and denom > 250.0:
+            r_d = (total_wealth_d - prev_total_val - ext_cf_today) / denom
+            if -0.20 < r_d < 0.20:
                 daily_twr_rets.append(r_d)
         prev_total_val = total_wealth_d
 
@@ -351,6 +429,13 @@ def compute_historical_performance_and_benchmark(
         "DCA Benchmark (€)": bm_vals,
         "Jouw Portefeuille (€)": port_vals,
     })
+
+    # Bereken appels-met-appels XIRR (exact dezelfde stortingsdata & bedragen)
+    end_d = dates[-1].date()
+    port_end_ex_div = max(0.0, float(port_vals[-1]) - cum_div)
+    port_xirr_pct = solve_xirr_from_flows(port_xirr_flows + [(end_d, port_end_ex_div)])
+    bm_xirr_pct = solve_xirr_from_flows(bm_xirr_flows + [(end_d, float(bm_vals[-1]))])
+    xirr_alpha_pct = round(port_xirr_pct - bm_xirr_pct, 2) if (port_xirr_pct is not None and bm_xirr_pct is not None) else None
 
     r_arr = np.array(daily_twr_rets, dtype=float)
     if len(r_arr) >= 10:
@@ -377,7 +462,11 @@ def compute_historical_performance_and_benchmark(
         "df": df_curve,
         "port_final_eur": float(port_vals[-1]),
         "bm_final_eur": float(bm_vals[-1]),
+        "diff_eur": round(float(port_vals[-1]) - float(bm_vals[-1]), 0),
         "net_inleg_eur": float(net_inlegs[-1]),
+        "port_xirr_pct": port_xirr_pct,
+        "bm_xirr_pct": bm_xirr_pct,
+        "xirr_alpha_pct": xirr_alpha_pct,
         "twr_total_pct": round(twr_total_pct, 2),
         "bm_twr_pct": round(bm_twr_pct, 2),
         "twr_alpha_pct": round(twr_total_pct - bm_twr_pct, 2),

@@ -62,8 +62,11 @@ from analytics import (
 )
 from tax_fire import (
     calculate_box3_comparison,
+    calculate_box3_winstbelasting,
     estimate_portfolio_value_on_date,
     extract_year_ledger_summary,
+    get_available_tax_years,
+    get_box3_year_defaults,
     simulate_fire_with_tax_drag,
 )
 
@@ -262,6 +265,7 @@ def render_dashboard() -> None:
     cash_eur = float(settings.get("cash_eur", 0.0))
     xirr_pct = compute_xirr(transactions, total_val, include_fees=include_fees)
     regions, sectors, currencies = compute_lookthrough_allocations(positions)
+    yield_pct_port = (acb["total_expected_div_eur"] / total_val * 100.0) if total_val > 0 else 1.2
 
     wishlist_hits = []
     for w in wishlist:
@@ -312,7 +316,6 @@ def render_dashboard() -> None:
             )
 
             tr_unr_pct = (acb["total_unrealized_eur"] / acb["total_open_cost_eur"] * 100.0) if acb["total_open_cost_eur"] > 0 else 0.0
-            yield_pct = (acb["total_expected_div_eur"] / total_val * 100.0) if total_val > 0 else 0.0
             yoc_pct = (acb["total_expected_div_eur"] / acb["total_open_cost_eur"] * 100.0) if acb["total_open_cost_eur"] > 0 else 0.0
 
             k1, k2, k3, k4 = st.columns(4)
@@ -335,7 +338,7 @@ def render_dashboard() -> None:
             k4.metric(
                 "Verwacht Dividend / Jaar",
                 f"€ {acb['total_expected_div_eur']:,.2f}",
-                delta=f"Yield {yield_pct:.2f}% | YoC {yoc_pct:.2f}%",
+                delta=f"Yield {yield_pct_port:.2f}% | YoC {yoc_pct:.2f}%",
                 delta_color="off",
             )
 
@@ -950,178 +953,286 @@ We vergelijken jouw resultaat met een passieve belegger die **exact hetzelfde to
             st.caption("Je wishlist is leeg. Voeg aandelen toe via Tab 3 (Kwaliteit & Reverse-DCF).")
 
     # -----------------------------------------------------------------
-    # TAB 5: BOX 3 (EXACT VOORINGEVULD UIT CSV + HIST. PEILDATUM) & FIRE
+    # TAB 5: TOEKOMSTBESTENDIGE BOX 3 (t/m 2028 & 2029+ WINSTBELASTING) & FIRE
     # -----------------------------------------------------------------
     with tabs[4]:
-        st.subheader("🇳🇱 Box 3 Vermogensbelasting (Automatisch uit CSV) & FIRE")
+        st.subheader("🇳🇱 Box 3 Vermogensbelasting (Toekomstbestendig t/m 2032+) & FIRE")
         render_help_button(
-            "Uitleg: Hoe de Box 3 berekening werkt (Forfaitair vs. Tegenbewijs)",
+            "Uitleg: Overbruggingswet (t/m 2028) vs. Vermogenswinstbelasting (2029+)",
             """
-**1. Automatisch uit je Trade Republic CSV ingevuld:**
-* **Beleggingen 1 januari:** Berekend uit je exacte aandelenposities op 31 december van het voorgaande jaar × de historische EUR-slotkoersen van die datum.
-* **TR Spaargeld 1 januari & TR Spaarrente:** Rechtstreeks gereconstrueerd uit alle kastransacties en maandelijkse `INTEREST_PAYMENT`-regels in je CSV.
-* **Netto Stortingen & Bruto Dividend:** Direct uit je transactie-grootboek van dat jaar. Voor de Tegenbewijsregeling telt **bruto dividend** (ingehouden buitenlandse bronbelasting verreken je apart).
-* Heb je daarnaast nog spaargeld op een andere bank (zoals een betaal- of spaarrekening)? Vul dat in bij **Overig spaargeld buiten TR**.
+**1. Jaren t/m 2028 (Overbruggingswet: Forfaitair vs. Tegenbewijs)**
+* **Forfaitair:** Belastingdienst rekent met forfaitaire percentages (2026: sparen 1,28%, beleggen 6,00%) mét **heffingsvrij vermogen** (€ 59.357 p.p. in 2026; dubbel met fiscaal partner).
+* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Bruto Dividend + Spaarrente − Schuldrente`. Geen heffingsvrij vermogen (36% vanaf de eerste euro). Je kiest altijd het goedkoopste stelsel.
 
-**2. Forfaitair vs. Tegenbewijs (2025 / 2026)**
-* **Forfaitair:** Officiële Belastingdienst-percentages (2026: sparen 1,28%, beleggen 6,00%; 2025: sparen 1,37%, beleggen 5,88%) mét **heffingsvrij vermogen** (€ 59.357 p.p. in 2026; dubbel met partner).
-* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Bruto Dividend + Spaarrente − Schuldrente`. **Let op:** bij tegenbewijs vervalt het heffingsvrije vermogen (36% vanaf de eerste euro winst). Je kiest altijd de laagste van beide.
+**2. Vanaf 2029 (Nieuwe Vermogenswinstbelasting — Realisatie)**
+* **Geen belasting op ongerealiseerde koerswinst:** Koersstijging op aandelen en ETF's die je vasthoudt blijft **belastingvrij doorgroeien** (compounding) tot het moment dat je verkoopt.
+* **Wel jaarlijks belast (boven heffingsvrij resultaat):** Direct rendement (bruto dividend + spaarrente − schuldrente) én **gerealiseerde verkoopwinst** bij verkoop (met fiscale step-up per 1 jan 2029).
+* **Verliesverrekening:** Heb je in een jaar een netto verlies? Dat schuift door om toekomstige winsten mee te verrekenen.
+
+**3. Toekomstbestendig**
+De jaarkeuze groeit elk jaar automatisch mee en onder **⚙️ Tarieven & Vrijstellingen aanpassen** kun je na elke Prinsjesdag direct nieuwe percentages of vrijstellingen invullen zonder code aan te passen.
             """,
         )
 
+        avail_years = get_available_tax_years(transactions)
+        curr_year = date.today().year
+        default_y_idx = avail_years.index(curr_year) if curr_year in avail_years else 0
+
         top_b1, top_b2 = st.columns([1.0, 1.5])
-        b3_year = top_b1.selectbox("Belastingjaar", [2026, 2025], index=0)
-        has_partner = top_b2.checkbox("Fiscaal partner (verdubbelt heffingsvrij vermogen & schuldendrempel)", value=True)
+        b3_year = top_b1.selectbox(
+            "Belastingjaar",
+            avail_years,
+            index=default_y_idx,
+            format_func=lambda y: f"{y} ({'Winstbelasting' if y >= 2029 else 'Overbruggingswet'})",
+        )
+        has_partner = top_b2.checkbox("Fiscaal partner (verdubbelt vrijstelling & drempel)", value=True)
 
+        yr_defaults = get_box3_year_defaults(b3_year)
+        is_winst_regime = (yr_defaults["regime"] == "winstbelasting")
         yr_ledger = extract_year_ledger_summary(transactions, b3_year)
-        jan1_date = date(b3_year - 1, 12, 31)
-        dec31_date = date(b3_year, 12, 31)
 
-        val_jan1_est, n_pos_jan1, jan1_src = estimate_portfolio_value_on_date(transactions, jan1_date, hist_eur_df_shared)
-        if b3_year >= date.today().year:
-            val_dec31_est = round(total_val, 2)
-            dec31_src = "Actuele live marktwaarde"
-        else:
-            val_dec31_est, _, dec31_src = estimate_portfolio_value_on_date(transactions, dec31_date, hist_eur_df_shared)
+        custom_params = {}
+        with st.expander(f"⚙️ Box 3 Tarieven & Vrijstellingen voor {b3_year} aanpassen (optioneel)"):
+            st.caption("Pas deze cijfers aan zodra de Belastingdienst voor dit jaar definitieve tarieven publiceert.")
+            if is_winst_regime:
+                cp1, cp2 = st.columns(2)
+                p_tar = cp1.number_input("Box 3 tarief (%)", 10.0, 55.0, float(yr_defaults["tarief"] * 100.0), 0.5, key=f"p_tar_{b3_year}")
+                p_hvr = cp2.number_input("Heffingsvrij resultaat per persoon (€)", 0.0, 25000.0, float(yr_defaults["heffingsvrij_resultaat_pp"]), 100.0, key=f"p_hvr_{b3_year}")
+                custom_params = {"tarief": p_tar / 100.0, "heffingsvrij_resultaat_pp": p_hvr}
+            else:
+                cp1, cp2, cp3, cp4, cp5 = st.columns(5)
+                p_hvv = cp1.number_input("Heffingsvrij p.p. (€)", 0.0, 250000.0, float(yr_defaults["vrijstelling_pp"]), 500.0, key=f"p_hvv_{b3_year}")
+                p_sp = cp2.number_input("Forfait sparen (%)", 0.0, 10.0, round(yr_defaults["forf_sparen"] * 100.0, 2), 0.05, key=f"p_sp_{b3_year}")
+                p_bl = cp3.number_input("Forfait beleggen (%)", 0.0, 15.0, round(yr_defaults["forf_beleggen"] * 100.0, 2), 0.05, key=f"p_bl_{b3_year}")
+                p_sc = cp4.number_input("Forfait schuld (%)", 0.0, 10.0, round(yr_defaults["forf_schuld"] * 100.0, 2), 0.05, key=f"p_sc_{b3_year}")
+                p_tar = cp5.number_input("Tarief (%)", 10.0, 55.0, float(yr_defaults["tarief"] * 100.0), 0.5, key=f"p_tar_{b3_year}")
+                custom_params = {
+                    "vrijstelling_pp": p_hvv,
+                    "forf_sparen": p_sp / 100.0,
+                    "forf_beleggen": p_bl / 100.0,
+                    "forf_schuld": p_sc / 100.0,
+                    "tarief": p_tar / 100.0,
+                }
 
         tr_spaar_jan1_auto = float((tr_cash_summary.get("jan1_balance_by_year") or {}).get(str(b3_year), 0.0))
         tr_rente_auto = float((tr_cash_summary.get("interest_by_year") or {}).get(str(b3_year), 0.0))
 
-        if tr_cash_summary.get("last_csv_date"):
-            st.info(
-                f"📂 **Automatisch uit je Trade Republic CSV (`{tr_cash_summary['last_csv_date']}`):**  \n"
-                f"• **TR Beleggingen 1 jan {b3_year}:** € {val_jan1_est:,.2f} ({n_pos_jan1} posities via *{jan1_src}*)  \n"
-                f"• **TR Spaargeld 1 jan {b3_year}:** € {tr_spaar_jan1_auto:,.2f} | **TR Ontvangen Rente {b3_year}:** € {tr_rente_auto:,.2f}  \n"
-                f"• **Netto stortingen {b3_year}:** € {yr_ledger['net_deposits_eur']:,.2f} | **Bruto dividend {b3_year}:** € {yr_ledger['dividends_gross_eur']:,.2f} (bronbelasting € {yr_ledger['dividends_tax_eur']:,.2f})"
+        # -------------------------------------------------------------
+        # REGIME A: VANAF 2029 — NIEUWE VERMOGENSWINSTBELASTING
+        # -------------------------------------------------------------
+        if is_winst_regime:
+            st.success(f"🏛️ **{yr_defaults['status_note']}**")
+            st.caption(
+                f"Uit je grootboek ({b3_year}): gerealiseerde verkoopwinst **€ {yr_ledger['realized_gain_eur']:+,.2f}**, "
+                f"bruto dividend **€ {yr_ledger['dividends_gross_eur']:,.2f}**, TR-rente **€ {tr_rente_auto:,.2f}**. "
+                f"(Voor toekomstige jaren kun je hieronder je verwachte cijfers simuleren.)"
             )
+
+            w_c1, w_c2 = st.columns(2)
+            with w_c1:
+                st.markdown(f"##### 1. Direct Rendement in {b3_year} (Jaarlijks belast)")
+                w_div = st.number_input(
+                    f"Bruto Ontvangen Dividend in {b3_year} (€)", 0.0, 500_000.0,
+                    float(yr_ledger["dividends_gross_eur"] if yr_ledger["dividends_gross_eur"] > 0 else round(acb["total_expected_div_eur"], 0)),
+                    50.0, key=f"w_div_{b3_year}",
+                )
+                w_tr_r = st.number_input(
+                    f"TR Spaarrente in {b3_year} (€)", 0.0, 100_000.0,
+                    float(round(tr_rente_auto, 2)), 25.0, key=f"w_tr_r_{b3_year}",
+                )
+                w_ov_r = st.number_input(
+                    "Overige Spaarrente buiten TR (€)", 0.0, 100_000.0, 0.0, 25.0, key=f"w_ov_r_{b3_year}",
+                )
+                w_sch_r = st.number_input(
+                    "Betaalde Box 3 Schuldrente (aftrekbaar, €)", 0.0, 100_000.0, 0.0, 50.0, key=f"w_sch_r_{b3_year}",
+                )
+
+            with w_c2:
+                st.markdown(f"##### 2. Vermogenswinst bij Verkoop in {b3_year}")
+                w_real = st.number_input(
+                    "Gerealiseerde Koerswinst / -verlies uit verkopen (€)", -1_000_000.0, 5_000_000.0,
+                    float(yr_ledger["realized_gain_eur"]), 250.0, key=f"w_real_{b3_year}",
+                    help="Alleen daadwerkelijk verkochte winst (boven gemiddelde verkrijgingsprijs / step-up 1-1-2029). € 0 als je niets verkoopt.",
+                )
+                w_verlies_prev = st.number_input(
+                    "Verliesverrekening uit eerdere jaren (carry-forward, €)", 0.0, 1_000_000.0, 0.0, 250.0, key=f"w_loss_{b3_year}",
+                )
+                w_unreal = st.number_input(
+                    f"Ongerealiseerde Koerswinst in {b3_year} (ONBELAST — alleen voor vergelijking, €)", -1_000_000.0, 5_000_000.0,
+                    round(total_val * 0.07, 0) if b3_year > curr_year else 0.0, 500.0, key=f"w_unr_{b3_year}",
+                    help="Deze koerswinst blijft onder de winstbelasting volledig onbelast zolang je niet verkoopt.",
+                )
+
+            wb = calculate_box3_winstbelasting(
+                b3_year, has_partner,
+                gerealiseerde_koerswinst=w_real,
+                ontvangen_dividend=w_div,
+                ontvangen_rente=(w_tr_r + w_ov_r),
+                betaalde_schuldrente=w_sch_r,
+                ongerealiseerde_koerswinst=w_unreal,
+                verliesverrekening_voorgaand=w_verlies_prev,
+                custom_params=custom_params,
+            )
+
+            st.caption(f"ℹ️ Heffingsvrij resultaat {b3_year}: **€ {wb['hvr_tot']:,.0f}** | Tarief: **{wb['tarief_pct']:.1f}%**")
+            wm1, wm2, wm3, wm4 = st.columns(4)
+            wm1.metric("Gerealiseerd Box 3 Inkomen", f"€ {wb['totaal_gerealiseerd_inkomen']:+,.2f}", f"Direct: € {wb['direct_rendement']:+,.0f} | Verkoop: € {wb['gerealiseerde_koerswinst']:+,.0f}", delta_color="off")
+            wm2.metric("Belastbaar na Vrijstelling", f"€ {wb['belastbaar_resultaat']:,.2f}", f"Vrijstelling: € {wb['hvr_tot']:,.0f}", delta_color="off")
+            wm3.metric(f"Te Betalen Box 3 ({b3_year})", f"€ {wb['tax_winstbelasting']:,.2f}", f"Carry-forward verlies: € {wb['nieuw_carryforward_verlies']:,.0f}" if wb["nieuw_carryforward_verlies"] > 0 else "Winstbelasting (Realisatie)", delta_color="off")
+            wm4.metric("Uitgestelde Belasting vs. Aanwas", f"€ {wb['uitgestelde_belasting']:,.2f}", f"Oud aanwasplan was € {wb['tax_aanwas_ref']:,.0f}", delta_color="off")
+
+        # -------------------------------------------------------------
+        # REGIME B: t/m 2028 — OVERBRUGGINGSWET (FORFAITAIR vs TEGENBEWIJS)
+        # -------------------------------------------------------------
         else:
-            st.warning("💡 Upload links eenmalig je **Trade Republic CSV** om je TR-spaarsaldo op 1 januari en ontvangen TR-spaarrente automatisch in te vullen.")
+            jan1_date = date(b3_year - 1, 12, 31)
+            dec31_date = date(b3_year, 12, 31)
 
-        b_col1, b_col2 = st.columns(2)
-        with b_col1:
-            st.markdown(f"##### 1. Vermogen op Peildatum (1 januari {b3_year})")
-            bel_jan1 = st.number_input(
-                f"Beleggingen 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_jan1_est, 2)), 500.0,
-                key=f"b3_bel_j1_{b3_year}",
-                help="Automatisch berekend uit je posities op 31-12 en historische slotkoersen. Je kunt het exacte bedrag van je TR jaaroverzicht invullen.",
-            )
-            tr_spaar_jan1 = st.number_input(
-                f"TR Spaargeld 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(tr_spaar_jan1_auto, 2)), 250.0,
-                key=f"b3_tr_sp_{b3_year}",
-            )
-            overig_spaar_jan1 = st.number_input(
-                f"Overig Spaargeld buiten TR op 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
-                key=f"b3_ov_sp_{b3_year}",
-                help="Bijv. betaal- en spaarrekeningen bij andere banken van jou en je partner samen.",
-            )
-            schuld_jan1 = st.number_input(
-                f"Box 3 Schulden 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
-                key=f"b3_sch_{b3_year}",
+            val_jan1_est, n_pos_jan1, jan1_src = estimate_portfolio_value_on_date(transactions, jan1_date, hist_eur_df_shared)
+            if b3_year >= curr_year:
+                val_dec31_est = round(total_val, 2)
+                dec31_src = "Actuele live marktwaarde"
+            else:
+                val_dec31_est, _, dec31_src = estimate_portfolio_value_on_date(transactions, dec31_date, hist_eur_df_shared)
+
+            if tr_cash_summary.get("last_csv_date"):
+                st.info(
+                    f"📂 **Automatisch uit je Trade Republic CSV (`{tr_cash_summary['last_csv_date']}`):**  \n"
+                    f"• **TR Beleggingen 1 jan {b3_year}:** € {val_jan1_est:,.2f} ({n_pos_jan1} posities via *{jan1_src}*)  \n"
+                    f"• **TR Spaargeld 1 jan {b3_year}:** € {tr_spaar_jan1_auto:,.2f} | **TR Ontvangen Rente {b3_year}:** € {tr_rente_auto:,.2f}  \n"
+                    f"• **Netto stortingen {b3_year}:** € {yr_ledger['net_deposits_eur']:,.2f} | **Bruto dividend {b3_year}:** € {yr_ledger['dividends_gross_eur']:,.2f} (bronbelasting € {yr_ledger['dividends_tax_eur']:,.2f})"
+                )
+            else:
+                st.warning("💡 Upload links eenmalig je **Trade Republic CSV** om je TR-spaarsaldo op 1 januari en ontvangen TR-spaarrente automatisch in te vullen.")
+
+            b_col1, b_col2 = st.columns(2)
+            with b_col1:
+                st.markdown(f"##### 1. Vermogen op Peildatum (1 januari {b3_year})")
+                bel_jan1 = st.number_input(
+                    f"Beleggingen 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_jan1_est, 2)), 500.0,
+                    key=f"b3_bel_j1_{b3_year}",
+                    help="Automatisch berekend uit je posities op 31-12 en historische slotkoersen. Je kunt het exacte bedrag van je TR jaaroverzicht invullen.",
+                )
+                tr_spaar_jan1 = st.number_input(
+                    f"TR Spaargeld 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(tr_spaar_jan1_auto, 2)), 250.0,
+                    key=f"b3_tr_sp_{b3_year}",
+                )
+                overig_spaar_jan1 = st.number_input(
+                    f"Overig Spaargeld buiten TR op 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
+                    key=f"b3_ov_sp_{b3_year}",
+                    help="Bijv. betaal- en spaarrekeningen bij andere banken van jou en je partner samen.",
+                )
+                schuld_jan1 = st.number_input(
+                    f"Box 3 Schulden 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
+                    key=f"b3_sch_{b3_year}",
+                )
+
+            with b_col2:
+                st.markdown(f"##### 2. Werkelijk Rendement in {b3_year} (Tegenbewijs)")
+                bel_dec31 = st.number_input(
+                    f"Beleggingen 31 dec / Huidig {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_dec31_est, 2)), 500.0,
+                    key=f"b3_bel_d31_{b3_year}",
+                    help=f"Bron: {dec31_src}",
+                )
+                net_stort = st.number_input(
+                    f"Netto Stortingen in {b3_year} (Koop − Verkoop, €)", -1_000_000.0, 1_000_000.0, float(yr_ledger["net_deposits_eur"]), 250.0,
+                    key=f"b3_nst_{b3_year}",
+                )
+                ontv_div = st.number_input(
+                    f"Bruto Ontvangen Dividend in {b3_year} (€)", 0.0, 500_000.0, float(yr_ledger["dividends_gross_eur"]), 50.0,
+                    key=f"b3_div_{b3_year}",
+                )
+                r_c1, r_c2 = st.columns(2)
+                tr_rente = r_c1.number_input(
+                    f"TR Spaarrente {b3_year} (€)", 0.0, 100_000.0, float(round(tr_rente_auto, 2)), 25.0,
+                    key=f"b3_tr_r_{b3_year}",
+                )
+                overig_rente = r_c2.number_input(
+                    "Overige Rente buiten TR (€)", 0.0, 100_000.0, 0.0, 25.0,
+                    key=f"b3_ov_r_{b3_year}",
+                )
+
+            b3 = calculate_box3_comparison(
+                b3_year, has_partner, bel_jan1, (tr_spaar_jan1 + overig_spaar_jan1), schuld_jan1,
+                bel_dec31, net_stort, ontv_div, (tr_rente + overig_rente), custom_params=custom_params,
             )
 
-        with b_col2:
-            st.markdown(f"##### 2. Werkelijk Rendement in {b3_year} (Tegenbewijs)")
-            bel_dec31 = st.number_input(
-                f"Beleggingen 31 dec / Huidig {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_dec31_est, 2)), 500.0,
-                key=f"b3_bel_d31_{b3_year}",
-                help=f"Bron: {dec31_src}",
-            )
-            net_stort = st.number_input(
-                f"Netto Stortingen in {b3_year} (Koop − Verkoop, €)", -1_000_000.0, 1_000_000.0, float(yr_ledger["net_deposits_eur"]), 250.0,
-                key=f"b3_nst_{b3_year}",
-            )
-            ontv_div = st.number_input(
-                f"Bruto Ontvangen Dividend in {b3_year} (€)", 0.0, 500_000.0, float(yr_ledger["dividends_gross_eur"]), 50.0,
-                key=f"b3_div_{b3_year}",
-            )
-            r_c1, r_c2 = st.columns(2)
-            tr_rente = r_c1.number_input(
-                f"TR Spaarrente {b3_year} (€)", 0.0, 100_000.0, float(round(tr_rente_auto, 2)), 25.0,
-                key=f"b3_tr_r_{b3_year}",
-            )
-            overig_rente = r_c2.number_input(
-                "Overige Rente buiten TR (€)", 0.0, 100_000.0, 0.0, 25.0,
-                key=f"b3_ov_r_{b3_year}",
-            )
+            st.caption(f"ℹ️ {b3['status_note']} | Heffingsvrij vermogen: **€ {b3['vrijstelling_tot']:,.0f}**")
+            for w_msg in b3["warnings"]:
+                st.warning(f"⚠️ {w_msg}")
 
-        totaal_spaar_jan1 = tr_spaar_jan1 + overig_spaar_jan1
-        totaal_rente = tr_rente + overig_rente
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Forfaitaire Belasting", f"€ {b3['tax_forfaitair']:,.2f}", f"Grondslag: € {b3['grondslag']:,.0f} ({b3['tot_forf_pct']:.2f}% forf.)", delta_color="off")
+            m2.metric("Werkelijk Rendement", f"€ {b3['werkelijk_rendement']:+,.2f}", f"Koerswinst: € {b3['koerswinst_beleggingen']:+,.0f} | Beleg.: {b3['bel_real_pct']:+.1f}%", delta_color="off")
+            m3.metric("Tegenbewijs Belasting", f"€ {b3['tax_werkelijk']:,.2f}", "Geen heffingsvrij vermogen", delta_color="off")
+            m4.metric("Laagste Belasting", f"€ {b3['optimal_tax']:,.2f}", f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})", delta_color="off")
 
-        b3 = calculate_box3_comparison(
-            b3_year, has_partner, bel_jan1, totaal_spaar_jan1, schuld_jan1,
-            bel_dec31, net_stort, ontv_div, totaal_rente,
-        )
-
-        st.caption(f"ℹ️ {b3['status_note']} | Heffingsvrij vermogen: **€ {b3['vrijstelling_tot']:,.0f}**")
-        for w_msg in b3["warnings"]:
-            st.warning(f"⚠️ {w_msg}")
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            "Forfaitaire Belasting",
-            f"€ {b3['tax_forfaitair']:,.2f}",
-            f"Grondslag: € {b3['grondslag']:,.0f} ({b3['tot_forf_pct']:.2f}% forf.)",
-            delta_color="off",
-        )
-        m2.metric(
-            "Werkelijk Rendement",
-            f"€ {b3['werkelijk_rendement']:+,.2f}",
-            f"Koerswinst: € {b3['koerswinst_beleggingen']:+,.0f} | Beleg.: {b3['bel_real_pct']:+.1f}%",
-            delta_color="off",
-        )
-        m3.metric(
-            "Tegenbewijs Belasting (36%)",
-            f"€ {b3['tax_werkelijk']:,.2f}",
-            "Geen heffingsvrij vermogen",
-            delta_color="off",
-        )
-        m4.metric(
-            "Laagste Belasting",
-            f"€ {b3['optimal_tax']:,.2f}",
-            f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})",
-            delta_color="off",
-        )
-
+        # -------------------------------------------------------------
+        # FIRE & VERVROEGD PENSIOEN SIMULATOR (2029+ WINSTBELASTING)
+        # -------------------------------------------------------------
         st.divider()
-        st.subheader("🚀 FIRE & Vervroegd Pensioen Simulator (incl. Box 3 2029+ Tax-Drag)")
-        fc1, fc2 = st.columns([1.0, 2.0])
+        st.subheader("🚀 FIRE & Vervroegd Pensioen Simulator (incl. 2029+ Vermogenswinstbelasting)")
+        render_help_button(
+            "Uitleg: Hoe werkt de 2029+ Vermogenswinstbelasting in deze FIRE-grafiek?",
+            """
+* **T/m 2028:** Overbruggingswet (forfaitair). Per **1 januari 2029** vindt een fiscale *step-up* plaats (kostprijs = marktwaarde op 1-1-2029).
+* **Vanaf 2029 (Winstbelasting):** Alleen je jaarlijkse **dividend** en eventuele **tussentijdse verkopen (herbalancering)** worden jaarlijks belast boven het heffingsvrije resultaat (€ 1.800 p.p. / € 3.600 met partner). De ongerealiseerde koersgroei blijft **bruto door-compounden**.
+* **Portefeuille vs. Netto na latente claim:** De blauwe hoofdlijn is je groeiende portefeuillewaarde. De gestippelde lijn daaronder toont wat je overhoudt als je op die dag in één keer alles zou verkopen en 36% winstbelasting over de opgebouwde koerswinst zou afrekenen.
+* **Echte Netto 4%-Opname:** Als je met vervroegd pensioen gaat en jaarlijks 4% opneemt, betaal je alléén 36% belasting over het **winstdeel** van die 4% (minus je jaarlijkse heffingsvrije resultaat) — je eigen inleg blijft belastingvrij.
+            """,
+        )
+
+        fc1, fc2 = st.columns([1.05, 1.95])
         with fc1:
             f_age = st.number_input("Huidige leeftijd", 18, 70, 37, 1)
             f_cap = st.number_input("Startkapitaal (€)", 0.0, 5_000_000.0, round(total_val + cash_eur, 0), 1000.0)
             f_mnd = st.number_input("Maandelijkse inleg (€)", 0.0, 25000.0, round(float(settings["weekly_dca_eur"]) * 4.33, 0), 50.0)
             f_yrs = st.slider("Horizon (jaren)", 5, 35, 20)
-            f_roi = st.slider("Verwacht bruto rendement (%/jr)", 3.0, 13.0, 8.0, 0.5)
-            f_fire_mnd = st.number_input("Gewenst netto inkomen p/m (4%-regel, €)", 500.0, 15000.0, 2500.0, 100.0)
+            f_roi = st.slider("Verwacht bruto totaalrendement (%/jr)", 3.0, 13.0, 8.0, 0.5)
+            f_div_y = st.slider("Waarvan direct dividendrendement (%/jr)", 0.0, 5.0, round(min(5.0, max(0.0, yield_pct_port)), 1), 0.1)
+            f_turn = st.slider("Jaarlijkse verkoop / herbalancering (%)", 0, 50, 5, 5, help="0% = puur buy & hold (accumulerende ETF); 5-10% = licht herbalanceren/trimmen.")
+            f_fire_mnd = st.number_input("Gewenst netto inkomen p/m (4%-regel, €)", 500.0, 15000.0, 5000.0, 250.0)
+            show_old_aanwas = st.checkbox("Toon verworpen 2029+ Aanwasstelsel ter vergelijking", value=True)
 
         with fc2:
             df_fire = simulate_fire_with_tax_drag(
-                start_capital=f_cap, monthly_deposit=f_mnd, current_age=int(f_age),
-                years=int(f_yrs), expected_return_pct=f_roi, has_partner=has_partner,
-                switch_to_2029_regime=True,
+                start_capital=f_cap,
+                monthly_deposit=f_mnd,
+                current_age=int(f_age),
+                years=int(f_yrs),
+                expected_return_pct=f_roi,
+                dividend_yield_pct=f_div_y,
+                annual_turnover_pct=float(f_turn),
+                has_partner=has_partner,
             )
             fire_target = f_fire_mnd * 12 * 25
             fig_f = go.Figure()
             fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["Eigen Inleg (€)"], name="Eigen Inleg", line=dict(color=MATTE_COLORS["grey"], width=2, dash="dot")))
-            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["Bruto (Zonder Box 3)"], name="Bruto (Zonder Box 3)", line=dict(color=MATTE_COLORS["green"], width=2.4, dash="dash")))
-            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["Forfaitair Stelsel"], name="Huidig Forfaitair", line=dict(color=MATTE_COLORS["blue"], width=2.4)))
-            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["NL Pad (2029+ Aanwas)"], name="NL Pad (2029+ Aanwas 36%)", line=dict(color=MATTE_COLORS["orange"], width=3)))
+            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["Bruto (Zonder Box 3)"], name="Bruto (Zonder Box 3)", line=dict(color=MATTE_COLORS["green"], width=2.2, dash="dash")))
+            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["2029+ Winstbelasting (Portefeuille)"], name="NL Pad: 2029+ Winstbelasting (Portefeuille)", line=dict(color=MATTE_COLORS["blue"], width=3.2)))
+            fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["2029+ Winstbelasting (Netto na claim)"], name="2029+ Winstbelasting (Netto na latente claim)", line=dict(color="#06B6D4", width=2.2, dash="dot")))
+            if show_old_aanwas:
+                fig_f.add_trace(go.Scatter(x=df_fire["Leeftijd"], y=df_fire["Verworpen: 2029+ Aanwas"], name="Verworpen: 2029+ Aanwas (36%)", line=dict(color=MATTE_COLORS["orange"], width=2.0, dash="dashdot")))
+
             fig_f.add_hline(y=fire_target, line_dash="dot", line_color=MATTE_COLORS["red"], annotation_text=f"FIRE Doel: € {fire_target:,.0f}")
             fig_f.update_layout(
-                height=360, margin=dict(t=35, b=15, l=10, r=10),
+                height=390, margin=dict(t=40, b=15, l=10, r=10),
                 xaxis_title="Leeftijd", yaxis_title="Vermogen (€)", hovermode="x unified",
                 plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-                legend=dict(orientation="h", y=1.08),
+                legend=dict(orientation="h", y=1.12),
             )
             fig_f.update_xaxes(fixedrange=True)
             fig_f.update_yaxes(fixedrange=True, gridcolor="rgba(128,128,128,0.15)")
             st.plotly_chart(fig_f, use_container_width=True, config=PLOTLY_CONFIG, key="fire_tax_chart")
 
             last_r = df_fire.iloc[-1]
-            tax_drag_eur = float(last_r["Bruto (Zonder Box 3)"] - last_r["NL Pad (2029+ Aanwas)"])
-            st.info(
-                f"Op leeftijd **{int(last_r['Leeftijd'])}**: netto vermogen onder 2029+ aanwasstelsel is **€ {last_r['NL Pad (2029+ Aanwas)']:,.0f}** "
-                f"(4% opname: **€ {(last_r['NL Pad (2029+ Aanwas)'] * 0.04) / 12:,.0f} / mnd**). "
-                f"Totale Box 3 tax-drag t.o.v. bruto groei: **€ {tax_drag_eur:,.0f}**."
+            voordeel_vs_aanwas_port = float(last_r["2029+ Winstbelasting (Portefeuille)"] - last_r["Verworpen: 2029+ Aanwas"])
+            voordeel_vs_aanwas_netto = float(last_r["2029+ Winstbelasting (Netto na claim)"] - last_r["Verworpen: 2029+ Aanwas"])
+            st.success(
+                f"🎉 **Op leeftijd {int(last_r['Leeftijd'])} onder 2029+ Vermogenswinstbelasting:**  \n"
+                f"• **Portefeuillewaarde:** € {last_r['2029+ Winstbelasting (Portefeuille)']:,.0f} (latente claim bij directe volledige verkoop: € {last_r['Latente Claim (€)']:,.0f} → netto **€ {last_r['2029+ Winstbelasting (Netto na claim)']:,.0f}**).  \n"
+                f"• **Echte netto 4%-opname:** **€ {last_r['Netto 4% Opname (€/mnd)']:,.0f} / maand** (belast alleen over het winstdeel boven je jaarlijkse vrijstelling).  \n"
+                f"• **Winst t.o.v. het verworpen aanwasstelsel:** **€ {voordeel_vs_aanwas_port:+,.0f}** meer vermogen aan het werk (**€ {voordeel_vs_aanwas_netto:+,.0f}** zelfs na directe volledige afrekening van de latente claim)."
             )
 
 

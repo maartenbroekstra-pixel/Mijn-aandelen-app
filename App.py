@@ -12,6 +12,7 @@ import yfinance as yf
 
 from config import (
     COUNTRY_COLORS,
+    KNOWN_TICKER_META,
     MATTE_COLORS,
     PLOTLY_CONFIG,
     SECTOR_COLORS,
@@ -50,6 +51,7 @@ from analytics import (
     compute_dca_plan,
     compute_historical_performance_and_benchmark,
     compute_lookthrough_allocations,
+    compute_portfolio_rating,
     compute_quality_scorecard,
     compute_reverse_dcf,
     compute_sensitivity_matrix,
@@ -84,7 +86,7 @@ st.markdown(
         div[data-testid="stMetricValue"] > div { font-size: 1.38rem !important; font-weight: 800 !important; }
         .score-badge {
             display: flex; align-items: center; justify-content: center;
-            width: 84px; height: 84px; border-radius: 50%;
+            width: 88px; height: 88px; border-radius: 50%;
             font-size: 28px; font-weight: 800; margin: auto;
         }
     </style>
@@ -150,7 +152,7 @@ def render_dashboard() -> None:
         st.session_state["search_results"] = []
 
     # =================================================================
-    # SIDEBAR: BELEID, XETRA EUR-KOERSEN, CSV IMPORT & BACKUP
+    # SIDEBAR: BELEID, TIJDSLOT-KOERSEN, CSV IMPORT & BACKUP
     # =================================================================
     st.sidebar.markdown(f"### 👤 {st.session_state.get('name', auth_name)}")
     authenticator.logout("Uitloggen", "sidebar")
@@ -164,9 +166,9 @@ def render_dashboard() -> None:
             s_dca = st.number_input("Standaard Wekelijkse DCA (€)", 0.0, 10000.0, float(settings["weekly_dca_eur"]), 25.0)
             s_fees = st.checkbox("Transactiekosten meerekenen in Buy-in", value=bool(settings.get("include_fees_in_cost", True)))
             s_xetra = st.checkbox(
-                "Gebruik Europese EUR-koersen (Xetra, zoals TR)",
+                "Slimme EU/US Koersselectie (Xetra overdag, US na 15:30)",
                 value=bool(settings.get("prefer_eur_xetra", True)),
-                help="Haalt waar beschikbaar de directe EUR-notering (.DE) op in plaats van US-koers × vertraagde FX.",
+                help="Pakt tussen 08:00 en 15:30 CET directe EUR-noteringen (Xetra), en schakelt tijdens Wall Street (15:30-22:30 CET) over op live US-koersen × EUR/USD.",
             )
             if st.form_submit_button("💾 Beleid Opslaan", use_container_width=True):
                 settings.update({
@@ -234,7 +236,7 @@ def render_dashboard() -> None:
 
     quotes = {}
     if all_quote_tickers:
-        with st.spinner("⚡ Live EUR-koersen synchroniseren..."):
+        with st.spinner("⚡ Live koersen & EUR-wisselkoersen synchroniseren..."):
             quotes = fetch_batch_quotes(all_quote_tickers, prefer_eur_xetra=prefer_xetra)
 
     include_fees = bool(settings.get("include_fees_in_cost", True))
@@ -243,6 +245,7 @@ def render_dashboard() -> None:
     total_val = acb["total_val_eur"]
     cash_eur = float(settings.get("cash_eur", 0.0))
     xirr_pct = compute_xirr(transactions, total_val, include_fees=include_fees)
+    regions, sectors, currencies = compute_lookthrough_allocations(positions)
 
     wishlist_hits = []
     for w in wishlist:
@@ -262,7 +265,7 @@ def render_dashboard() -> None:
         "🎯 Cockpit & DCA",
         "📋 Posities & TR-Check",
         "🔬 Kwaliteit & Reverse-DCF",
-        "⚡ Risico, Benchmark & Wishlist",
+        "⚡ Rating, Benchmark & Wishlist",
         "🇳🇱 Box 3 & FIRE",
     ])
 
@@ -272,21 +275,23 @@ def render_dashboard() -> None:
     with tabs[0]:
         if acb["missing_price_tickers"]:
             st.error(
-                f"⚠️ **Waardeverschil met Trade Republic gedetecteerd:** Voor deze posities kon Yahoo geen koers ophalen (staan op € 0): "
-                f"**{', '.join(acb['missing_price_tickers'])}**. Koppel ze in Tab *Posities & TR-Check → ISIN Koppeling*."
+                f"⚠️ **Ontbrekende koers gedetecteerd:** Voor deze posities kon geen koers worden opgehaald (staan op € 0): "
+                f"**{', '.join(acb['missing_price_tickers'])}**. Koppel ze in Tab *Posities & TR-Check*."
             )
 
         if not positions:
-            st.info("👋 Upload links je **Trade Republic CSV** (of een **JSON-backup**) om direct je portefeuille, TR-reconciliatie en DCA-plan te zien.")
+            st.info("👋 Upload links je **Trade Republic CSV** (of een **JSON-backup**) om direct je portefeuille en DCA-plan te zien.")
         else:
             render_help_button(
-                "Uitleg: waar kijk ik naar? (En waarom € 129k vs € 131k?)",
-                """
+                "Uitleg: waar kijk ik naar op deze pagina?",
+                f"""
 **Zo lees je de 4 kaarten in gewone taal:**
-* **Belegd Vermogen (TR Brokerage):** De actuele marktwaarde van je openstaande aandelen en ETF's (**zonder** uitgekeerd cash-dividend — precies zoals Trade Republic onder *Brokerage* toont).
-* **Totaal incl. Netto Dividend (~€ 2k hoger):** Je Belegd Vermogen + je uitgekeerde netto dividenden op je bank/cash-rekening. Dat verklaart het verschil van ~€ 1.900 tussen Brokerage (~€ 129k) en totaal vermogen (~€ 131k).
-* **Totaal Rendement (TR Max-stijl):** Alle winst die je ooit gemaakt hebt (openstaande koerswinst + gerealiseerde verkoopwinst + netto dividend) gedeeld door je netto eigen inleg.
-* **XIRR (% per jaar):** Je echte *jaargemiddelde* rendement. Omdat je langer dan 1 jaar belegt, is dit jaargemiddelde logischerwijs lager dan het cumulatieve *Max*-%.
+* **Belegd Vermogen (Brokerage):** De actuele marktwaarde van je openstaande aandelen en ETF's (**€ {total_val:,.2f}**), zonder uitgekeerd cash-dividend — net zoals Trade Republic onder *Brokerage* toont.
+* **Incl. Netto Dividend:** Je belegd vermogen plus al je netto ontvangen dividenden (**€ {acb['total_dividends_eur']:,.2f}**), samen **€ {total_val + acb['total_dividends_eur']:,.2f}**.
+* **Totaal Rendement (TR Max-stijl):** Alle winst samen (openstaande koerswinst + gerealiseerde verkoopwinst + netto dividend) gedeeld door je netto eigen inleg.
+* **XIRR (% per jaar):** Je echte *jaargemiddelde* rendement, rekening houdend met elke stortingsdatum. Beleg je langer dan 1 jaar, dan ligt dit jaarcijfer vanzelf lager dan het cumulatieve totaalpercentage.
+* **Ongerealiseerde Koerswinst:** Alleen de koerswinst op de stukken die je *nu* bezit t.o.v. je gemiddelde Buy-in (excl. dividend).
+* **Verwacht Dividend / Jaar:** **Yield** is t.o.v. de huidige koers; **YoC (Yield on Cost)** is t.o.v. wat jij er zelf voor betaald hebt.
                 """,
             )
 
@@ -296,7 +301,7 @@ def render_dashboard() -> None:
 
             k1, k2, k3, k4 = st.columns(4)
             k1.metric(
-                "Belegd Vermogen (TR Brokerage)",
+                "Belegd Vermogen (Brokerage)",
                 f"€ {total_val:,.2f}",
                 delta=f"Incl. netto div: € {total_val + acb['total_dividends_eur']:,.0f}",
                 delta_color="off",
@@ -325,9 +330,9 @@ def render_dashboard() -> None:
                 render_help_button(
                     "Hoe werkt de DCA-Assistent?",
                     """
-Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je automatisch aan je eigen spelregels (in het zijmenu):
-* **Core ETF-doel (bijv. 25%):** Zakt je All-World ETF onder je doel, dan adviseert de app om eerst een deel naar je ETF te sturen.
-* **Max Cap (bijv. 10%):** Groeit een los aandeel boven je limiet, dan krijg je een seintje om daar even niet bij te storten.
+Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je aan je eigen spelregels (in het zijmenu):
+* **Core ETF-doel:** Zakt je All-World ETF onder je doelweging, dan adviseert de app om eerst een deel naar je ETF te sturen.
+* **Max Cap:** Groeit een los aandeel boven je limiet, dan krijg je een seintje om daar niet bij te storten.
                     """,
                 )
                 deposit_now = st.number_input("Te beleggen bedrag deze week/maand (€)", 0.0, 50000.0, float(settings["weekly_dca_eur"]), 25.0)
@@ -361,10 +366,9 @@ Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je
             render_help_button(
                 "Wat betekent Look-Through?",
                 """
-Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. **Look-Through** kijkt *door* je ETF heen en telt die onderliggende VS-, Tech- en Dollar-weging op bij je losse aandelen.
+Een All-World ETF bestaat voor ca. 62% uit Amerikaanse bedrijven en ca. 25% uit Tech. **Look-Through** kijkt door je ETF heen en telt die onderliggende VS-, Tech- en Dollar-weging op bij je losse aandelen, zodat je je werkelijke spreiding ziet.
                 """,
             )
-            regions, sectors, currencies = compute_lookthrough_allocations(positions)
             p1, p2, p3 = st.columns(3)
 
             def _donut(data_dict: dict, title: str, color_map: dict | None, key: str):
@@ -389,16 +393,21 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
             st.divider()
             c_tm, c_ev = st.columns([1.65, 1.35])
             with c_tm:
-                hm_mode = st.radio("Treemap kleur:", ["TR Winst (%)", "Dag %"], horizontal=True)
+                st.markdown("##### 🗺️ Portfolio Treemap (% van je Totale Portefeuille)")
+                hm_mode = st.radio("Kleur op basis van:", ["TR Winst (%)", "Dag %"], horizontal=True)
                 df_tm = pd.DataFrame(positions)
                 bound = 3.5 if hm_mode == "Dag %" else 35.0
                 fig_tm = px.treemap(
-                    df_tm, path=[px.Constant("Portfolio"), "Type", "Ticker"], values="Waarde (€)", color=hm_mode,
+                    df_tm, path=[px.Constant("Totale Portefeuille"), "Type", "Ticker"], values="Waarde (€)", color=hm_mode,
                     color_continuous_scale=["#EF4444", "#334155", "#10B981"], color_continuous_midpoint=0, range_color=[-bound, bound],
-                    hover_data={"Naam": True, "Waarde (€)": ":,.2f", "TR Koerswinst (€)": ":+,.2f", "TR Winst (%)": ":+.1f"},
+                    hover_data={"Naam": True, "Waarde (€)": ":,.2f", "TR Koerswinst (€)": ":+,.2f", "TR Winst (%)": ":+.1f", "Weging (%)": ":.1f"},
                 )
-                fig_tm.update_traces(textinfo="label+percent parent", textfont=dict(size=13, color="white"))
-                fig_tm.update_layout(height=340, margin=dict(t=10, b=10, l=0, r=0), paper_bgcolor="rgba(0,0,0,0)")
+                fig_tm.update_traces(
+                    textinfo="label+percent root",
+                    textfont=dict(size=13, color="white"),
+                    hovertemplate="<b>%{customdata[0]} (%{label})</b><br>Waarde: € %{value:,.2f} (%{customdata[4]:.1f}% van totaal)<br>Koerswinst: € %{customdata[2]:+,.2f} (%{customdata[3]:+.1f}%)<extra></extra>",
+                )
+                fig_tm.update_layout(height=360, margin=dict(t=10, b=10, l=0, r=0), paper_bgcolor="rgba(0,0,0,0)")
                 st.plotly_chart(fig_tm, use_container_width=True, config=PLOTLY_CONFIG, key="cockpit_tm")
 
             with c_ev:
@@ -426,9 +435,9 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
         render_help_button(
             "Uitleg kolommen & verschilcheck met Trade Republic",
             """
-* **Bron:** Laat zien van welke beurs de live EUR-koers komt (met Xetra-voorkeur aan zijn dit `.DE`-noteringen in directe euro's, net als TR).
-* **Buy-in (€):** Je gemiddelde aankoopprijs per stuk (Average Cost Basis) — identiek aan Trade Republic.
-* **TR Koerswinst (€) & %:** `Waarde − Open Inleg` (ongerealiseerde winst zoals op positie-niveau in TR).
+* **Bron & Koers-tijd:** Laat zien welke beurs en welk tijdstip gebruikt is. Tussen 08:00 en 15:30 CET worden directe Xetra EUR-koersen gebruikt; zodra Wall Street open is (15:30–22:30 CET) schakelt de app automatisch over op live US-koersen × EUR/USD zodat je niet op oude 17:30-slotkoersen kijkt.
+* **Buy-in (€):** Gemiddelde aankoopprijs per stuk (Average Cost Basis), gelijk aan Trade Republic.
+* **TR Koerswinst (€) & %:** Ongerealiseerde koerswinst op je huidige stukken (excl. dividend).
 * **Ontv. Div (€):** Netto ontvangen dividend na ingehouden bronbelasting.
             """,
         )
@@ -446,13 +455,14 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
                 diff_tr = tr_app_val - total_val
                 st.write(
                     f"**Verschil (TR minus deze app):** `€ {diff_tr:+,.2f}` ({(diff_tr / tr_app_val * 100 if tr_app_val > 0 else 0):+.2f}%).  \n"
-                    f"Tip: check in de tabel hieronder de kolom **Koers (€)** naast je TR-app (vooral `SSUN.F` Samsung GDR of een recente Saveback-aankoop ná je laatste CSV-export)."
+                    "Kijk in de tabel hieronder vooral naar de kolommen **Koers (€)** en **Koers-tijd** naast je TR-app. "
+                    "GDR's zoals Samsung (`SSUN.F`) of recente aankopen na je laatste CSV-export zijn veruit de meest voorkomende oorzaak van een restverschil."
                 )
 
             df_pos = pd.DataFrame(positions)
             st.dataframe(
                 df_pos[[
-                    "Ticker", "Bron", "Naam", "Type", "Aantal", "Buy-in (€)", "Open Inleg (€)",
+                    "Ticker", "Bron", "Koers-tijd", "Naam", "Type", "Aantal", "Buy-in (€)", "Open Inleg (€)",
                     "Koers (€)", "Waarde (€)", "TR Koerswinst (€)", "TR Winst (%)",
                     "Ontv. Div (€)", "Gerealiseerd (€)", "Weging (%)",
                 ]],
@@ -497,7 +507,7 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
         with c_add:
             st.markdown("#### ➕ Handmatige Transactie")
             with st.form("manual_tx_form"):
-                mt_ticker = st.text_input("Ticker (bijv. ASML.AS, MSFT, VWCE.DE)").strip().upper()
+                mt_ticker = st.text_input("Ticker (bijv. ASML.AS, MSFT, WEBN.DE)").strip().upper()
                 mt_type = st.selectbox("Type", ["BUY", "SELL", "DIVIDEND", "SPLIT"])
                 mt_cls = st.selectbox("Categorie", ["STOCK", "FUND"])
                 mt_date = st.date_input("Datum", value=date.today())
@@ -534,21 +544,22 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
                     st.rerun()
 
     # -----------------------------------------------------------------
-    # TAB 3: KWALITEIT (4 PIJLERS) & REVERSE-DCF ANALYSE
+    # TAB 3: KWALITEIT (4 PIJLERS) & WATERDICHTE REVERSE-DCF ANALYSE
     # -----------------------------------------------------------------
     with tabs[2]:
         st.subheader("🔬 Kwaliteitsanalyse & Reverse-DCF Waardering")
         render_help_button(
-            "Uitleg: Quality Score, Reverse-DCF & alle ratio's in lekentaal",
+            "Uitleg: Quality Score, Reverse-DCF & kerncijfers in lekentaal",
             """
 **1. De 4-Pijler Quality Score (0–10)**
-* **Winstgevendheid & Moat:** **ROIC** (>15% = sterk concurrentievoordeel) en **FCF-marge** (hoeveel echte vrije cash overblijft van elke euro omzet).
-* **Balans & Veiligheid:** **Net Debt / EBITDA** (jaren winst om schuld af te lossen; onder 1,5× is ijzersterk; negatief = netto cash).
-* **Groei:** Gemiddelde jaarlijkse groei van omzet en vrije kasstroom (3 jaar).
-* **Waardering:** **FCF Yield** (vrije kasstroom / beurswaarde; hoger = goedkoper) en **Forward P/E**.
+* **Winstgevendheid & Moat:** **ROIC** (>15% = sterk concurrentievoordeel) en **FCF-marge** (percentage van de omzet dat echte vrije cash wordt).
+* **Balans & Veiligheid:** **Net Debt / EBITDA** (in hoeveel jaar het bedrijf zijn schuld kan aflossen; onder 1,5x is ijzersterk; negatief betekent meer cash dan schuld).
+* **Groei:** Gemiddelde jaarlijkse groei van omzet en vrije kasstroom over 3 jaar.
+* **Waardering:** **FCF Yield** (vrije kasstroom gedeeld door beurswaarde; hoger = goedkoper) en **Forward / Trailing P/E**.
+* Pijlers zonder data worden niet kunstmatig op 5,0 gezet maar netjes buiten de weging gelaten.
 
 **2. Wat is een Reverse-DCF?**
-Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de huidige beurskoers te rechtvaardigen. Prijs de markt minder groei in dan het bedrijf historisch haalt, dan is er een veiligheidsmarge.
+Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar per jaar moet groeien* om de huidige beurskoers waar te maken. Ligt die ingeprijsde groei duidelijk lager dan de historische groei van het bedrijf, dan betaal je een aantrekkelijke prijs.
             """,
         )
 
@@ -575,7 +586,7 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
             sel_opt = st.selectbox("Selecteer resultaat:", st.session_state["search_results"])
             sel_ticker = sel_opt.split(" | ")[0].strip()
 
-            with st.spinner(f"4-laags fundamentals (Yahoo + Jaarrekening + Finviz) laden voor {sel_ticker}..."):
+            with st.spinner(f"5-laags fundamentals (Yahoo + FastInfo + Jaarrekening + Finviz) laden voor {sel_ticker}..."):
                 fund = fetch_fundamentals(sel_ticker)
 
             info = fund["info"]
@@ -584,14 +595,17 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
             sym = "€" if curr == "EUR" else "$" if curr == "USD" else f"{curr} "
             eur_conv = get_currency_rate(curr, "EUR")
             scorecard = compute_quality_scorecard(fund)
-            comp_name = info.get("longName") or info.get("shortName") or sel_ticker
+            comp_name = info.get("longName") or info.get("shortName") or KNOWN_TICKER_META.get(sel_ticker, {}).get("name") or sel_ticker
 
             st.divider()
             h1, h2, h3 = st.columns([2.2, 1.1, 1.5])
             with h1:
                 st.markdown(f"### {comp_name} ({sel_ticker})")
                 st.caption(f"🏭 {info.get('sector')}  •  🌍 {info.get('country')}  •  💱 {curr}")
-                st.markdown(f"#### {sym}{price:,.2f}  *(≈ € {price * eur_conv:,.2f})*")
+                if curr == "EUR":
+                    st.markdown(f"#### € {price:,.2f}")
+                else:
+                    st.markdown(f"#### {sym}{price:,.2f}  *(ca. € {price * eur_conv:,.2f})*")
                 lo52, hi52 = info.get("fiftyTwoWeekLow"), info.get("fiftyTwoWeekHigh")
                 if lo52 and hi52 and hi52 > lo52 and price > 0:
                     pos52 = max(0.0, min(1.0, (price - lo52) / (hi52 - lo52)))
@@ -602,13 +616,16 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
                 sc_col = MATTE_COLORS["green"] if sc_tot >= 7.2 else MATTE_COLORS["orange"] if sc_tot >= 5.5 else MATTE_COLORS["red"]
                 st.markdown(
                     f'<div style="text-align:center;"><div class="score-badge" style="border:5px solid {sc_col}; color:{sc_col};">{sc_tot}</div>'
-                    f'<div style="font-size:0.80rem; margin-top:6px; opacity:0.85;">Quality Score / 10</div></div>',
+                    f'<div style="font-size:0.78rem; margin-top:6px; opacity:0.85;">Quality Score / 10<br>({scorecard["coverage_count"]}/{scorecard["coverage_total"]} cijfers)</div></div>',
                     unsafe_allow_html=True,
                 )
 
             with h3:
                 for p_lbl, p_sc in scorecard["pillars"].items():
-                    st.progress(min(1.0, p_sc / 10.0), text=f"{p_lbl}: **{p_sc}/10**")
+                    if p_sc is not None:
+                        st.progress(min(1.0, p_sc / 10.0), text=f"{p_lbl}: **{p_sc}/10**")
+                    else:
+                        st.progress(0.0, text=f"{p_lbl}: *Geen data*")
 
             with st.expander("➕ Toevoegen aan Wishlist"):
                 with st.form("quick_wish_form"):
@@ -624,12 +641,26 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
 
             st.divider()
             st.markdown("#### 🧮 Interactieve Reverse-DCF (Wat prijst de markt vandaag in?)")
-            mcap, fcf_0 = fund.get("market_cap"), fund.get("fcf_latest")
-            if mcap and fcf_0 and fcf_0 > 0:
+            auto_mcap = fund.get("market_cap")
+            auto_fcf = fund.get("fcf_latest")
+
+            with st.expander("✏️ Handmatige Reverse-DCF invoer / controle (in miljoenen)", expanded=(not auto_mcap or not auto_fcf or auto_fcf <= 0)):
+                st.caption(
+                    f"Automatisch gevonden — Beurswaarde: **{f'{sym}{auto_mcap/1e6:,.0f}M' if auto_mcap else 'N/A'}** ({fund.get('market_cap_src', 'N/A')}) | "
+                    f"FCF: **{f'{sym}{auto_fcf/1e6:,.0f}M' if auto_fcf else 'N/A'}** ({fund.get('fcf_basis_note', '')}, jaarrekening {fund.get('statement_currency', curr)} → {curr})."
+                )
+                mo1, mo2 = st.columns(2)
+                mcap_m = mo1.number_input(f"Beurswaarde ({curr}, in miljoenen)", 0.0, 20_000_000.0, round((auto_mcap or 0.0) / 1e6, 1), 100.0, key=f"mcap_{sel_ticker}")
+                fcf_m = mo2.number_input(f"Free Cash Flow ({curr}, in miljoenen)", -1_000_000.0, 5_000_000.0, round((auto_fcf or 0.0) / 1e6, 1), 50.0, key=f"fcf_{sel_ticker}")
+
+            eff_mcap = mcap_m * 1e6 if mcap_m > 0 else auto_mcap
+            eff_fcf = fcf_m * 1e6 if fcf_m > 0 else auto_fcf
+
+            if eff_mcap and eff_fcf and eff_fcf > 0:
                 rc1, rc2, rc3, rc4 = st.columns([1.1, 1.1, 1.1, 1.5])
                 disc_r = rc1.slider("Vereist Rendement (%/jr)", 7.0, 15.0, 10.0, 0.5)
                 term_m = rc2.slider("Exit Multiple (na 10j)", 10.0, 30.0, 18.0, 1.0)
-                implied_g = compute_reverse_dcf(mcap, fcf_0, discount_rate_pct=disc_r, terminal_multiple=term_m, years=10)
+                implied_g = compute_reverse_dcf(eff_mcap, eff_fcf, discount_rate_pct=disc_r, terminal_multiple=term_m, years=10)
                 hist_g = fund.get("fcf_cagr_3y") if fund.get("fcf_cagr_3y") is not None else fund.get("rev_cagr_3y")
 
                 rc3.metric(
@@ -649,29 +680,29 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
                     elif implied_g is not None:
                         st.info(f"De huidige koers vereist **{implied_g:.1f}%** jaarlijkse FCF-groei over 10 jaar.")
 
-                sens_df = compute_sensitivity_matrix(mcap, fcf_0, years=10)
+                sens_df = compute_sensitivity_matrix(eff_mcap, eff_fcf, years=10)
                 if sens_df is not None:
                     with st.expander("📊 Sensitivity Matrix (Vereist Rendement vs. Exit Multiple)"):
                         st.dataframe(sens_df, use_container_width=True, hide_index=True)
             else:
-                st.info("Reverse-DCF niet mogelijk: positieve Free Cash Flow of Market Cap ontbreekt.")
+                st.info("Vul hierboven handmatig Beurswaarde en een positieve Free Cash Flow (in miljoenen) in om de Reverse-DCF alsnog te berekenen.")
 
             st.divider()
             st.markdown("#### 📊 Fundamentele Kerncijfers (incl. Bronvermelding)")
             m = fund["metrics"]
             specs = [
-                ("ROIC", "roic", "{:.1f}%", "Rendement op geïnvesteerd kapitaal (>15% = top)."),
+                ("ROIC", "roic", "{:.1f}%", "Rendement op geïnvesteerd kapitaal (>15% = sterk concurrentievoordeel)."),
                 ("FCF Marge", "fcf_margin", "{:.1f}%", "Deel van de omzet dat vrije cash wordt."),
-                ("FCF Yield", "fcf_yield", "{:.2f}%", "Vrije kasstroom / beurswaarde. Hoger = goedkoper."),
-                ("Net Debt / EBITDA", "net_debt_ebitda", "{:.2f}x", "Jaren winst nodig om netto schuld af te lossen (<1,5x = sterk)."),
+                ("FCF Yield", "fcf_yield", "{:.2f}%", "Vrije kasstroom gedeeld door beurswaarde. Hoger = goedkoper."),
+                ("Net Debt / EBITDA", "net_debt_ebitda", "{:.2f}x", "Aantal jaar winst nodig om netto schuld af te lossen (<1,5x = sterk)."),
                 ("Interest Coverage", "interest_coverage", "{:.1f}x", "Hoe vaak rente uit winst betaald kan worden."),
-                ("Forward P/E", "forward_pe", "{:.1f}x", "Koers / verwachte winst komend jaar."),
-                ("Trailing P/E", "pe", "{:.1f}x", "Koers / behaalde winst afgelopen 12 maanden."),
+                ("Forward P/E", "forward_pe", "{:.1f}x", "Koers gedeeld door verwachte winst komend jaar."),
+                ("Trailing P/E", "pe", "{:.1f}x", "Koers gedeeld door behaalde winst afgelopen jaar."),
                 ("ROE", "roe", "{:.1f}%", "Rendement op eigen vermogen."),
                 ("Netto Winstmarge", "margin", "{:.1f}%", "Nettowinst per euro omzet."),
                 ("Debt / Equity", "de", "{:.2f}", "Schuld t.o.v. eigen vermogen."),
                 ("Current Ratio", "cr", "{:.2f}", "Korte-termijn liquiditeit (>1,5 = ruim)."),
-                ("Dividend Yield", "div", "{:.2f}%", "Jaarlijks dividend / koers."),
+                ("Dividend Yield", "div", "{:.2f}%", "Jaarlijks dividend gedeeld door koers."),
             ]
             cols_m = st.columns(4)
             for i, (lbl, k, fmt, hlp) in enumerate(specs):
@@ -715,53 +746,31 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
                     st.metric("Analisten Consensus Doel", f"{sym}{fund['target_val']:,.2f}", f"{up_pct:+.1f}% vs koers")
 
     # -----------------------------------------------------------------
-    # TAB 4: RISICO, ZUIVERE BENCHMARK (DUBBELE VERGELIJKING) & WISHLIST
+    # TAB 4: PORTFOLIO RATING, TIMING-EERLIJKE BENCHMARK & WISHLIST
     # -----------------------------------------------------------------
     with tabs[3]:
-        st.subheader("⚡ Zuivere Benchmark & Risicoprofiel")
+        st.subheader("🏆 Portfolio Rating, Benchmark & Risicoprofiel")
         render_help_button(
-            "Uitleg: Werkelijkheid vs. Timing-Gecorrigeerde DCA, TWR & Risico",
+            "Uitleg: Rapportcijfer, Standaard Wekelijkse Benchmark & 3-Staps Attributie",
             """
-**Waarom staan hier TWEE vergelijkingen?**
-1. **Werkelijkheid (Jouw Losse Aandelen vs. Jouw Eigen ETF's):** Vergelijkt direct wat jouw losse aandelen écht hebben opgebracht naast je eigen `WEBN` + `VWCE` posities.
-2. **Timing-gecorrigeerd (Hypothetische DCA in WEBN/VWCE):** Rekent uit wat er was gebeurd als je **elke euro van je losse aandelen op exact dezelfde aankoopdag** in de ETF had gestopt. Omdat je tijdens de april–juli 2025 dip extra veel in losse aandelen stortte, geeft deze simulatie die sterke dip-timing óók aan de ETF cadeau.
+**1. Hoofd-benchmark: Standaard Vaste Wekelijkse ETF (Timing telt mee als skill!)**
+We vergelijken jouw resultaat met een passieve belegger die **exact hetzelfde totale netto bedrag** braaf elke week gelijkmatig in de gekozen ETF (bijv. WEBN of VWCE) stortte. Extra kopen in beursdips wordt zo terecht als **jouw verdienste** gerekend.
 
-**Overige termen:**
-* **TWR (Valuation-to-Valuation):** Zuiver koersrendement gemeten op de stukken van gisteren (immuun voor stortingen en splits).
-* **Belegd vs. Totaal incl. Dividend:** Belegd vermogen sluit exact aan op Tab 1 & TR Brokerage; voor een eerlijke vergelijking met accumulerende ETF's (zoals WEBN/VWCE) tellen we je uitgekeerde netto dividenden er zichtbaar bij op.
-* **Max Drawdown / Sharpe / Beta:** Grootste daling van piek tot dal, rendement per risico-eenheid (>1,0 goed) en beweeglijkheid t.o.v. de markt.
+**2. De 3-Staps Performance Attributie (Waar komt je rendement vandaan?)**
+* **Passieve Basis:** Wat een standaard wekelijkse ETF-inleg had opgeleverd.
+* **+ Timing-Skill:** Extra euro's verdiend door juist in dips meer bij te storten.
+* **+ Aandelenselectie:** Wat je losse aandelen extra (of minder) deden t.o.v. de ETF op dezelfde aankoopdata.
+
+**3. Portfolio Rating (0–10)**
+Weegt 5 objectieve pijlers: Rendement & Alpha (30%), Risico-efficiëntie / Sharpe & Drawdown (20%), Timing & DCA-discipline (15%), Spreiding & 10%-cap naleving (20%) en Portefeuillebalans (15%), direct vergeleken met particuliere beleggers (DALBAR), actieve fondsen (SPIVA) en 50 jaar MSCI World.
             """,
         )
 
         if transactions:
-            # BLOK 1: WERKELIJKHEID — JOUW LOSSE AANDELEN vs. JOUW EIGEN ETF'S
-            st.markdown("##### 1️⃣ Werkelijkheid: Jouw Losse Aandelen vs. Jouw Eigen ETF's (WEBN + VWCE)")
-            h2h = compute_stocks_vs_own_etfs(transactions, quotes, include_fees=include_fees)
-            hw1, hw2, hw3 = st.columns(3)
-            hw1.metric(
-                "Jouw Losse Aandelen (All-in)",
-                f"{h2h['stocks_cum_pct']:+.2f}%",
-                delta=f"XIRR: {h2h['stocks_xirr']:+.2f}%/jr | +€ {h2h['stocks_gain_eur']:,.0f}" if h2h["stocks_xirr"] is not None else None,
-                delta_color="off",
-            )
-            hw2.metric(
-                "Jouw Eigen ETF's (WEBN + VWCE)",
-                f"{h2h['etf_cum_pct']:+.2f}%",
-                delta=f"XIRR: {h2h['etf_xirr']:+.2f}%/jr | +€ {h2h['etf_gain_eur']:,.0f}" if h2h["etf_xirr"] is not None else None,
-                delta_color="off",
-            )
-            hw3.metric(
-                "Voorsprong Aandelen op Eigen ETF's",
-                f"{h2h['cum_diff']:+.2f}%",
-                delta=f"{h2h['xirr_diff']:+.2f}% / jr (XIRR verschil)" if h2h["xirr_diff"] is not None else None,
-            )
-
-            st.divider()
-            st.markdown("##### 2️⃣ Timing-Gecorrigeerde Benchmark (Exact zelfde stortingsdata in gekozen ETF)")
             bc1, bc2 = st.columns([1.2, 1.2])
             bm_scope_lbl = bc1.radio("Scope:", ["Volledige Portefeuille (incl. ETF's)", "Alleen Losse Aandelen (Stock Picking)"], horizontal=True)
             bm_choice = bc2.selectbox(
-                "Benchmark:",
+                "Vergelijk met Standaard Wekelijkse DCA in:",
                 [("WEBN.DE", "Amundi Prime All-World (WEBN)"), ("VWCE.DE", "Vanguard FTSE All-World (VWCE)"), ("^GSPC", "S&P 500 (in hist. EUR)")],
                 format_func=lambda x: x[1],
             )
@@ -770,7 +779,7 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
             start_str = max(earliest_dt - timedelta(days=5), date.today() - timedelta(days=365 * 5)).strftime("%Y-%m-%d")
             dl_tickers = tuple(sorted(set(all_tx_tickers) | {bm_choice[0]}))
 
-            with st.spinner("Gevectoriseerde historie + historische FX ophalen..."):
+            with st.spinner("Gevectoriseerde historie + historische FX & Rating berekenen..."):
                 hist_eur_df, _ = fetch_historical_prices_and_fx(dl_tickers, start_str)
 
             bm_res = compute_historical_performance_and_benchmark(
@@ -779,57 +788,93 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
             )
 
             if bm_res:
-                rk1, rk2, rk3, rk4, rk5 = st.columns(5)
+                top_10 = [p["Ticker"] for p in positions[:10]]
+                corr_df, clusters = compute_correlation_clusters(hist_eur_df, top_10, threshold=0.72)
 
-                p_x, b_x, x_a = bm_res["port_xirr_pct"], bm_res["bm_xirr_pct"], bm_res["xirr_alpha_pct"]
+                # --- BLOK 1: PORTFOLIO RATING SCORECARD & PEER PERSPECTIEF ---
+                rating = compute_portfolio_rating(
+                    positions, bm_res, regions, sectors, clusters, acb["dca_monthly"],
+                    target_etf_pct=float(settings["target_etf_pct"]),
+                    max_cap_pct=float(settings["max_position_cap_pct"]),
+                )
+                r_col1, r_col2 = st.columns([1.0, 2.2])
+                with r_col1:
+                    rt_val = rating["total"]
+                    rt_col = MATTE_COLORS["green"] if rt_val >= 7.2 else MATTE_COLORS["orange"] if rt_val >= 6.0 else MATTE_COLORS["red"]
+                    st.markdown(
+                        f'<div style="text-align:center; padding-top:8px;">'
+                        f'<div class="score-badge" style="border:5px solid {rt_col}; color:{rt_col};">{rt_val}</div>'
+                        f'<div style="font-size:1.2rem; color:#F59E0B; margin-top:6px;">{rating["stars"]}</div>'
+                        f'<div style="font-weight:700; font-size:0.95rem;">{rating["verdict"]}</div>'
+                        f'<div style="font-size:0.78rem; opacity:0.75;">Portfolio Rating / 10</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                with r_col2:
+                    st.markdown("##### 📊 Opbouw Rapportcijfer (5 Pijlers)")
+                    for p_lbl, p_sc in rating["pillars"].items():
+                        st.progress(min(1.0, p_sc / 10.0), text=f"{p_lbl}: **{p_sc}/10**")
+
+                with st.expander("🌍 Jouw Prestaties in Perspectief (Peers & Historische Benchmarks)", expanded=True):
+                    st.dataframe(pd.DataFrame(rating["peers"]), use_container_width=True, hide_index=True)
+
+                st.divider()
+                # --- BLOK 2: HOOFD-BENCHMARK (STANDAARD WEKELIJKSE DCA) & 3-STAPS ATTRIBUTIE ---
+                st.markdown(f"##### ⚖️ Jouw Portefeuille vs. Standaard Wekelijkse {bm_choice[0]} (€ {bm_res['weekly_amt_eur']:,.0f}/week × {bm_res['n_weeks']} weken)")
+                rk1, rk2, rk3, rk4 = st.columns(4)
                 rk1.metric(
-                    "Jouw XIRR vs. DCA-BM",
-                    f"{p_x:+.2f}% / jr" if p_x is not None else "N/A",
-                    delta=f"{x_a:+.2f}% vs {bm_choice[0]} ({b_x:+.1f}%)" if (x_a is not None and b_x is not None) else None,
+                    f"Jouw Rendement vs. Wekelijkse {bm_choice[0]}",
+                    f"{bm_res['port_cum_pct']:+.2f}%",
+                    delta=f"{bm_res['total_vs_const_pct']:+.2f}% vs vaste DCA ({bm_res['const_bm_cum_pct']:+.2f}%)",
                 )
-
-                diff_e = bm_res["diff_eur"]
                 rk2.metric(
-                    f"Totaal (€ {bm_res['port_brokerage_eur']:,.0f} + € {bm_res['cum_div_eur']:,.0f} div)",
-                    f"€ {bm_res['port_final_eur']:,.0f}",
-                    delta=f"{diff_e:+,.0f} € (BM: € {bm_res['bm_final_eur']:,.0f})",
+                    "Voorsprong in Euro's (incl. netto div)",
+                    f"€ {bm_res['total_vs_const_eur']:+,.0f}",
+                    delta=f"{bm_res['xirr_vs_const_pct']:+.2f}%/jr XIRR" if bm_res["xirr_vs_const_pct"] is not None else None,
                 )
-
                 rk3.metric(
-                    "Jouw TWR (Zuiver)",
-                    f"{bm_res['twr_total_pct']:+.1f}%",
-                    delta=f"{bm_res['twr_alpha_pct']:+.1f}% alpha vs BM ({bm_res['bm_twr_pct']:+.1f}%)",
-                )
-
-                rk4.metric(
-                    "Max Drawdown",
+                    "Max Drawdown (vs. ETF)",
                     f"{bm_res['max_drawdown_pct']:.1f}%",
-                    delta=f"Volatiliteit: {bm_res['volatility_pct']:.1f}%/jr",
+                    delta=f"ETF: {bm_res['bm_max_dd_pct']:.1f}% | Vol: {bm_res['volatility_pct']:.1f}%",
                     delta_color="off",
                 )
-
-                scoped_p = [p for p in positions if (p["Type"] == "Aandeel" if scope_code == "STOCKS_ONLY" else True) and p.get("Beta") is not None]
-                w_beta = (sum(p["Beta"] * p["Waarde (€)"] for p in scoped_p) / sum(p["Waarde (€)"] for p in scoped_p)) if scoped_p else 1.0
-                rk5.metric(
+                rk4.metric(
                     "Sharpe / Beta",
-                    f"{bm_res['sharpe']:.2f} / {w_beta:.2f}",
+                    f"{bm_res['sharpe']:.2f} / {rating['w_beta']:.2f}",
                     delta=f"Sortino: {bm_res['sortino']:.2f}",
                     delta_color="off",
                 )
 
+                st.markdown("##### 🧩 3-Staps Performance Attributie (Waar komt jouw resultaat vandaan?)")
+                a1, a2, a3, a4 = st.columns(4)
+                a1.metric("1. Passieve Basis (Vaste DCA)", f"€ {bm_res['const_bm_final_eur']:,.0f}", f"{bm_res['const_bm_cum_pct']:+.2f}%", delta_color="off")
+                a2.metric("2. + Jouw Timing-Skill", f"€ {bm_res['timing_eur']:+,.0f}", f"{bm_res['timing_pct']:+.2f}% door dip-inleg")
+                a3.metric("3. + Aandelenselectie", f"€ {bm_res['selection_eur']:+,.0f}", f"{bm_res['selection_pct']:+.2f}% vs ETF op zelfde data")
+                a4.metric("= Jouw Totaal (incl. div)", f"€ {bm_res['port_final_eur']:,.0f}", f"{bm_res['port_cum_pct']:+.2f}% (Brokerage € {bm_res['port_brokerage_eur']:,.0f})", delta_color="off")
+
+                show_var_line = st.checkbox("Toon ook hulplijn 'ETF met jouw exacte dip-timing'", value=False)
                 df_c = bm_res["df"]
                 fig_bm = go.Figure()
-                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Netto Inleg (€)"], name="Netto Inleg (€)", line=dict(color=MATTE_COLORS["grey"], width=1.8, dash="dot")))
-                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["DCA Benchmark (€)"], name=f"DCA in {bm_choice[1]}", line=dict(color=MATTE_COLORS["orange"], width=2.4)))
-                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Jouw Portefeuille (€)"], name="Jouw Portefeuille (incl. Netto Div)", line=dict(color=MATTE_COLORS["green"], width=2.8)))
-                fig_bm.update_layout(height=340, margin=dict(t=25, b=10, l=10, r=10), yaxis_title="Waarde (€)", hovermode="x unified", plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=1.06))
+                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Netto Inleg (€)"], name="Netto Eigen Inleg (€)", line=dict(color=MATTE_COLORS["grey"], width=1.8, dash="dot")))
+                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Vaste Wekelijkse ETF (€)"], name=f"Standaard Wekelijkse {bm_choice[0]}", line=dict(color=MATTE_COLORS["orange"], width=2.4)))
+                if show_var_line:
+                    fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["ETF met Jouw Timing (€)"], name=f"{bm_choice[0]} met jouw dip-timing", line=dict(color=MATTE_COLORS["blue"], width=1.8, dash="dash")))
+                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Jouw Portefeuille (€)"], name="Jouw Portefeuille (incl. Netto Div)", line=dict(color=MATTE_COLORS["green"], width=3.0)))
+                fig_bm.update_layout(height=340, margin=dict(t=25, b=10, l=10, r=10), yaxis_title="Waarde (€)", hovermode="x unified", plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=1.08))
                 fig_bm.update_xaxes(fixedrange=True)
                 fig_bm.update_yaxes(fixedrange=True, gridcolor="rgba(128,128,128,0.15)")
                 st.plotly_chart(fig_bm, use_container_width=True, config=PLOTLY_CONFIG, key="bm_chart")
 
-                top_10 = [p["Ticker"] for p in positions[:10]]
-                corr_df, clusters = compute_correlation_clusters(hist_eur_df, top_10, threshold=0.72)
+                st.divider()
+                st.markdown("##### 🥊 Direct Duel in Jouw Portefeuille: Eigen Losse Aandelen vs. Eigen ETF's")
+                h2h = compute_stocks_vs_own_etfs(transactions, quotes, include_fees=include_fees)
+                hw1, hw2, hw3 = st.columns(3)
+                hw1.metric("Jouw Losse Aandelen (All-in)", f"{h2h['stocks_cum_pct']:+.2f}%", f"XIRR: {h2h['stocks_xirr']:+.2f}%/jr | +€ {h2h['stocks_gain_eur']:,.0f}" if h2h["stocks_xirr"] is not None else None, delta_color="off")
+                hw2.metric("Jouw Eigen ETF's (WEBN + VWCE)", f"{h2h['etf_cum_pct']:+.2f}%", f"XIRR: {h2h['etf_xirr']:+.2f}%/jr | +€ {h2h['etf_gain_eur']:,.0f}" if h2h["etf_xirr"] is not None else None, delta_color="off")
+                hw3.metric("Voorsprong Aandelen op Eigen ETF's", f"{h2h['cum_diff']:+.2f}%", f"{h2h['xirr_diff']:+.2f}% / jr (XIRR)" if h2h["xirr_diff"] is not None else None)
+
                 if corr_df is not None:
+                    st.divider()
                     cc1, cc2 = st.columns([1.6, 1.0])
                     with cc1:
                         st.markdown("##### 🔗 Correlatiematrix (Top 10 Posities, 1J in EUR)")
@@ -844,7 +889,7 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
                         else:
                             st.success("Geen sterk gecorreleerde clusters (> 0,72) in je top 10!")
         else:
-            st.info("Importeer eerst transacties om je benchmark- en risicoprofiel door te rekenen.")
+            st.info("Importeer eerst transacties om je rating en benchmark door te rekenen.")
 
         st.divider()
         st.markdown("#### ❤️ Wishlist & Koopzone Bewaking")
@@ -895,11 +940,11 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de
             "Uitleg: Box 3 Tegenbewijs & het nieuwe stelsel vanaf 2029",
             """
 **1. Forfaitair vs. Tegenbewijs (2025 / 2026)**
-* **Forfaitair:** Fictief rendement (~6% op beleggingen), mét heffingsvrij vermogen (~€ 59.357 p.p., dubbel met fiscaal partner).
-* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Dividend + Rente`. **Let op:** bij tegenbewijs geldt géén heffingsvrij vermogen (36% vanaf de eerste euro winst). Je kiest altijd de laagste van de twee.
+* **Forfaitair:** Fictief rendement (ca. 6% op beleggingen), mét heffingsvrij vermogen (ca. € 59.357 p.p., dubbel met fiscaal partner).
+* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Dividend + Rente`. **Let op:** bij tegenbewijs geldt géén heffingsvrij vermogen (36% vanaf de eerste euro winst). Je kiest altijd het laagste van de twee.
 
 **2. FIRE Simulator met 2029+ Tax-Drag**
-Vanaf 2029 geldt naar verwachting **vermogensaanwasbelasting**: elk jaar 36% belasting over je werkelijke jaarwinst boven het heffingsvrije resultaat (~€ 1.800 p.p.).
+Vanaf 2029 geldt naar verwachting **vermogensaanwasbelasting**: elk jaar 36% belasting over je werkelijke jaarwinst boven het heffingsvrije resultaat (ca. € 1.800 p.p.).
             """,
         )
 

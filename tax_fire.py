@@ -3,57 +3,147 @@ from datetime import date
 
 
 # =====================================================================
-# 1. OFFICIËLE BOX 3 PARAMETERS (BELASTINGDIENST 2025 DEFINITIEF / 2026)
+# 1. TOEKOMSTBESTENDIGE BOX 3 REGIMES & PARAMETERS (2025 -> 2035+)
 # =====================================================================
-BOX3_PARAMS = {
+KNOWN_BOX3_PARAMS = {
     2025: {
+        "regime": "overbrugging",
         "vrijstelling_pp": 57684.0,
         "schuldendrempel_pp": 3800.0,
         "forf_sparen": 0.0137,       # Definitief 2025
         "forf_beleggen": 0.0588,     # Definitief 2025
         "forf_schuld": 0.0270,       # Definitief 2025
         "tarief": 0.36,
-        "status_note": "Definitieve percentages 2025 (sparen 1,37% | beleggen 5,88% | schulden 2,70%)",
+        "heffingsvrij_resultaat_pp": 0.0,
+        "status_note": "Overbruggingswet 2025 — definitieve cijfers (sparen 1,37% | beleggen 5,88% | schulden 2,70%)",
     },
     2026: {
+        "regime": "overbrugging",
         "vrijstelling_pp": 59357.0,
         "schuldendrempel_pp": 3800.0,
-        "forf_sparen": 0.0128,       # Voorlopig 2026 (definitief begin 2027)
+        "forf_sparen": 0.0128,       # Voorlopig 2026
         "forf_beleggen": 0.0600,     # Definitief 2026
-        "forf_schuld": 0.0270,       # Voorlopig 2026 (definitief begin 2027)
+        "forf_schuld": 0.0270,       # Voorlopig 2026
         "tarief": 0.36,
-        "status_note": "Officiële percentages 2026 (sparen 1,28% voorlopig | beleggen 6,00% definitief | schulden 2,70% voorlopig)",
+        "heffingsvrij_resultaat_pp": 0.0,
+        "status_note": "Overbruggingswet 2026 — officiële cijfers (sparen 1,28% voorlopig | beleggen 6,00% definitief | schulden 2,70%)",
+    },
+    2027: {
+        "regime": "overbrugging",
+        "vrijstelling_pp": 60500.0,
+        "schuldendrempel_pp": 3900.0,
+        "forf_sparen": 0.0130,
+        "forf_beleggen": 0.0600,
+        "forf_schuld": 0.0270,
+        "tarief": 0.36,
+        "heffingsvrij_resultaat_pp": 0.0,
+        "status_note": "Overbruggingswet 2027 — prognose (pas eenvoudig aan onder Tarieven zodra definitief)",
+    },
+    2028: {
+        "regime": "overbrugging",
+        "vrijstelling_pp": 61700.0,
+        "schuldendrempel_pp": 4000.0,
+        "forf_sparen": 0.0130,
+        "forf_beleggen": 0.0600,
+        "forf_schuld": 0.0270,
+        "tarief": 0.36,
+        "heffingsvrij_resultaat_pp": 0.0,
+        "status_note": "Overbruggingswet 2028 — laatste overbruggingsjaar vóór 2029+ winstbelasting (prognose, aanpasbaar)",
     },
 }
 
 
+def get_box3_year_defaults(year: int) -> dict:
+    """Geeft voor elk belastingjaar (ook 2029, 2030, 2035+) passende standaardparameters terug."""
+    if year in KNOWN_BOX3_PARAMS:
+        return KNOWN_BOX3_PARAMS[year].copy()
+    if year < 2025:
+        base = KNOWN_BOX3_PARAMS[2025].copy()
+        base["status_note"] = f"Overbruggingswet {year} — controleer/pas percentages aan onder Tarieven"
+        return base
+    # Vanaf 2029: Vermogenswinstbelasting (besluit Eerste Kamer — realisatiebelasting)
+    yrs_since_2029 = max(0, year - 2029)
+    hvr_est = round(1800.0 * (1.02 ** yrs_since_2029), 0)
+    return {
+        "regime": "winstbelasting",
+        "vrijstelling_pp": 0.0,
+        "schuldendrempel_pp": 0.0,
+        "forf_sparen": 0.0,
+        "forf_beleggen": 0.0,
+        "forf_schuld": 0.0,
+        "tarief": 0.36,
+        "heffingsvrij_resultaat_pp": hvr_est,
+        "status_note": f"Nieuw Box 3 stelsel {year} — Vermogenswinstbelasting (belasting op direct rendement + gerealiseerde verkoopwinst; ongerealiseerde koerswinst onbelast tot verkoop)",
+    }
+
+
+def get_available_tax_years(transactions: list[dict]) -> list[int]:
+    """Toekomstbestendige jaarkeuze: van vroegste transactiejaar (max 2025) t/m huidig jaar + 6 (minstens 2032)."""
+    today_y = date.today().year
+    tx_years = [tx["date"].year for tx in transactions if tx.get("date")]
+    min_y = min(2025, min(tx_years)) if tx_years else 2025
+    max_y = max(today_y + 6, 2032)
+    return list(range(max_y, min_y - 1, -1))
+
+
 def extract_year_ledger_summary(transactions: list[dict], year: int) -> dict:
     """
-    Haalt netto stortingen (inclusief orderkosten) én bruto/netto dividend voor een specifiek
-    belastingjaar rechtstreeks uit het transactie-grootboek.
-    Let op: voor de Box 3 Tegenbewijsregeling telt BRUTO dividend (ingehouden bronbelasting
-    wordt apart verrekend via voorkoming dubbele belasting).
+    Haalt voor een specifiek belastingjaar uit het grootboek:
+      - Netto stortingen (inclusief orderkosten)
+      - Bruto & netto dividend + bronbelasting
+      - Gerealiseerde koerswinst/-verlies (via Average Cost Basis) voor de 2029+ winstbelasting
     """
-    buys = sells = divs_gross = divs_tax = 0.0
-    for tx in transactions:
-        dt = tx["date"]
-        if dt.year != year:
-            continue
+    buys = sells = divs_gross = divs_tax = realized_gain_year = 0.0
+    ledgers: dict[str, dict[str, float]] = {}
+
+    for tx in sorted(transactions, key=lambda x: (x["date"], x.get("id", 0))):
         tt = tx["tx_type"]
+        if tt == "MIGRATION":
+            continue
+        dt = tx["date"]
+        t = tx["ticker"]
+        sh = float(tx.get("shares", 0.0))
         amt = abs(float(tx.get("amount_eur", 0.0)))
         fee = abs(float(tx.get("fee_eur", 0.0)))
         tax = abs(float(tx.get("tax_eur", 0.0)))
+
+        L = ledgers.setdefault(t, {"shares": 0.0, "cost": 0.0})
+
         if tt == "BUY":
-            buys += amt + fee
+            L["shares"] += abs(sh)
+            L["cost"] += amt + fee
+            if dt.year == year:
+                buys += amt + fee
         elif tt == "SELL":
-            sells += max(0.0, amt - fee)
+            s_sold = abs(sh)
+            proceeds = max(0.0, amt - fee)
+            if L["shares"] > 1e-8:
+                avg_c = L["cost"] / L["shares"]
+                eff_sold = min(s_sold, L["shares"])
+                cost_rem = avg_c * eff_sold
+                L["shares"] = max(0.0, L["shares"] - s_sold)
+                L["cost"] = max(0.0, L["cost"] - cost_rem)
+                pnl = proceeds - cost_rem
+            else:
+                pnl = proceeds
+            if L["shares"] < 1e-6:
+                L["shares"] = 0.0
+                L["cost"] = 0.0
+            if dt.year == year:
+                sells += proceeds
+                realized_gain_year += pnl
         elif tt == "DIVIDEND":
-            divs_gross += amt
-            divs_tax += tax
+            if dt.year == year:
+                divs_gross += amt
+                divs_tax += tax
+        elif tt in ("SPLIT", "REVERSE_SPLIT"):
+            L["shares"] = max(0.0, L["shares"] + sh)
+
     return {
         "buys_eur": round(buys, 2),
         "sells_eur": round(sells, 2),
         "net_deposits_eur": round(buys - sells, 2),
+        "realized_gain_eur": round(realized_gain_year, 2),
         "dividends_gross_eur": round(divs_gross, 2),
         "dividends_tax_eur": round(divs_tax, 2),
         "dividends_net_eur": round(max(0.0, divs_gross - divs_tax), 2),
@@ -62,7 +152,6 @@ def extract_year_ledger_summary(transactions: list[dict], year: int) -> dict:
 
 
 def _split_adjust_txs_for_valuation(transactions: list[dict]) -> list[dict]:
-    """Past pre-split aantallen aan op split-adjusted Yahoo slotkoersen (bijv. 15:1 reverse split)."""
     by_ticker: dict[str, list[dict]] = {}
     for tx in transactions:
         if tx["tx_type"] == "MIGRATION":
@@ -115,11 +204,6 @@ def estimate_portfolio_value_on_date(
     target_date: date,
     hist_eur_df: pd.DataFrame | None = None,
 ) -> tuple[float, int, str]:
-    """
-    Berekent de werkelijke beleggingswaarde op een historische peildatum (bijv. 31-12-2025 voor
-    1 januari 2026) op basis van de exacte posities op die datum × historische EUR-slotkoersen
-    (met automatische fallback naar de laatste bekende Trade Republic transactieprijs <= peildatum).
-    """
     if not transactions:
         return 0.0, 0, "Geen transacties"
 
@@ -175,6 +259,9 @@ def estimate_portfolio_value_on_date(
     return round(total_val, 2), len(active), src
 
 
+# =====================================================================
+# 2. BOX 3 CALCULATOR: OVERBRUGGING (t/m 2028) & WINSTBELASTING (2029+)
+# =====================================================================
 def calculate_box3_comparison(
     year: int,
     has_partner: bool,
@@ -186,21 +273,18 @@ def calculate_box3_comparison(
     ontvangen_dividend: float,
     ontvangen_rente: float,
     betaalde_schuldrente: float = 0.0,
+    custom_params: dict | None = None,
 ) -> dict:
-    """
-    Exacte vergelijking tussen Forfaitaire Overbruggingswet en Tegenbewijsregeling (Werkelijk Rendement):
-      1. Officiële Belastingdienst-forfaits (2025 definitief / 2026).
-      2. Werkelijk rendement = (Eindwaarde − Beginwaarde − Netto stortingen) + Bruto Dividend + Rente − Schuldrente.
-      3. Tegenbewijs kent GEEN heffingsvrij vermogen (36% vanaf € 1 werkelijk rendement).
-      4. Inclusief sanity-checks tegen typfouten.
-    """
-    p = BOX3_PARAMS.get(year, BOX3_PARAMS[2026])
+    """Overbruggingswet (t/m 2028): Forfaitair vs. Tegenbewijsregeling."""
+    p = get_box3_year_defaults(year)
+    if custom_params:
+        p.update(custom_params)
+
     mult = 2 if has_partner else 1
     vrijstelling_tot = p["vrijstelling_pp"] * mult
     schuldendrempel_tot = p["schuldendrempel_pp"] * mult
-    tarief = p["tarief"]
+    tarief = float(p["tarief"])
 
-    # 1. Forfaitair stelsel
     aftrekbare_schuld = max(0.0, schulden_jan1 - schuldendrempel_tot)
     bezittingen_tot = spaargeld_jan1 + beleggingen_jan1
     rendementsgrondslag = max(0.0, bezittingen_tot - aftrekbare_schuld)
@@ -214,7 +298,6 @@ def calculate_box3_comparison(
     belastbaar_forfaitair = forfaitair_rendement * aandeel
     tax_forfaitair = belastbaar_forfaitair * tarief
 
-    # 2. Tegenbewijsregeling (Werkelijk Rendement — geen heffingsvrij vermogen)
     koerswinst_beleggingen = (beleggingen_dec31 - beleggingen_jan1) - netto_stortingen
     werkelijk_rendement = koerswinst_beleggingen + ontvangen_dividend + ontvangen_rente - betaalde_schuldrente
     tax_werkelijk = max(0.0, werkelijk_rendement) * tarief
@@ -226,7 +309,6 @@ def calculate_box3_comparison(
     bel_real_pct = ((koerswinst_beleggingen + ontvangen_dividend) / avg_bel * 100.0) if (beleggingen_jan1 > 0 or beleggingen_dec31 > 0) else 0.0
     spaar_real_pct = (ontvangen_rente / spaargeld_jan1 * 100.0) if spaargeld_jan1 > 0 else 0.0
     tot_forf_pct = (forfaitair_rendement / rendementsgrondslag * 100.0) if rendementsgrondslag > 0 else 0.0
-    tot_werk_pct = (werkelijk_rendement / max(1.0, rendementsgrondslag + (0.5 * netto_stortingen)) * 100.0) if rendementsgrondslag > 0 else 0.0
 
     warnings = []
     if beleggingen_jan1 > 5000 and abs(koerswinst_beleggingen) < 5.0:
@@ -240,10 +322,7 @@ def calculate_box3_comparison(
 
     return {
         "status_note": p["status_note"],
-        "forf_sparen_pct": round(p["forf_sparen"] * 100.0, 2),
-        "forf_beleggen_pct": round(p["forf_beleggen"] * 100.0, 2),
         "vrijstelling_tot": round(vrijstelling_tot, 2),
-        "bezittingen_tot": round(bezittingen_tot, 2),
         "grondslag": round(grondslag, 2),
         "forfaitair_rendement": round(forfaitair_rendement, 2),
         "belastbaar_forfaitair": round(belastbaar_forfaitair, 2),
@@ -255,76 +334,191 @@ def calculate_box3_comparison(
         "besparing": round(abs(tax_forfaitair - tax_werkelijk), 2),
         "best_regime": best_regime,
         "bel_real_pct": round(bel_real_pct, 2),
-        "spaar_real_pct": round(spaar_real_pct, 2),
         "tot_forf_pct": round(tot_forf_pct, 2),
-        "tot_werk_pct": round(tot_werk_pct, 2),
         "warnings": warnings,
     }
 
 
+def calculate_box3_winstbelasting(
+    year: int,
+    has_partner: bool,
+    gerealiseerde_koerswinst: float,
+    ontvangen_dividend: float,
+    ontvangen_rente: float,
+    betaalde_schuldrente: float = 0.0,
+    ongerealiseerde_koerswinst: float = 0.0,
+    verliesverrekening_voorgaand: float = 0.0,
+    custom_params: dict | None = None,
+) -> dict:
+    """
+    Nieuwe Box 3 Vermogenswinstbelasting (2029+, besluit Eerste Kamer):
+      - Belast: direct rendement (dividend + rente − schuldrente) + gerealiseerde verkoopwinst
+      - Onbelast tot verkoop: ongerealiseerde koerswinst op aangehouden aandelen/ETF's
+      - Inclusief heffingsvrij resultaat (p.p., dubbel met fiscaal partner) & verliesverrekening
+    """
+    p = get_box3_year_defaults(year)
+    if custom_params:
+        p.update(custom_params)
+
+    mult = 2 if has_partner else 1
+    hvr_tot = float(p.get("heffingsvrij_resultaat_pp", 1800.0)) * mult
+    tarief = float(p.get("tarief", 0.36))
+
+    direct_rendement = ontvangen_dividend + ontvangen_rente - betaalde_schuldrente
+    totaal_gerealiseerd_inkomen = direct_rendement + gerealiseerde_koerswinst
+
+    na_verliesverrekening = totaal_gerealiseerd_inkomen - max(0.0, verliesverrekening_voorgaand)
+    nieuw_carryforward_verlies = abs(na_verliesverrekening) if na_verliesverrekening < 0 else 0.0
+
+    belastbaar_resultaat = max(0.0, na_verliesverrekening - hvr_tot)
+    tax_winstbelasting = belastbaar_resultaat * tarief
+
+    aanwas_inkomen = direct_rendement + gerealiseerde_koerswinst + ongerealiseerde_koerswinst - max(0.0, verliesverrekening_voorgaand)
+    tax_aanwas_ref = max(0.0, aanwas_inkomen - hvr_tot) * tarief
+    uitgestelde_belasting = max(0.0, tax_aanwas_ref - tax_winstbelasting)
+
+    return {
+        "status_note": p["status_note"],
+        "hvr_tot": round(hvr_tot, 2),
+        "tarief_pct": round(tarief * 100.0, 1),
+        "direct_rendement": round(direct_rendement, 2),
+        "gerealiseerde_koerswinst": round(gerealiseerde_koerswinst, 2),
+        "totaal_gerealiseerd_inkomen": round(totaal_gerealiseerd_inkomen, 2),
+        "belastbaar_resultaat": round(belastbaar_resultaat, 2),
+        "tax_winstbelasting": round(tax_winstbelasting, 2),
+        "nieuw_carryforward_verlies": round(nieuw_carryforward_verlies, 2),
+        "tax_aanwas_ref": round(tax_aanwas_ref, 2),
+        "uitgestelde_belasting": round(uitgestelde_belasting, 2),
+    }
+
+
+# =====================================================================
+# 3. FIRE SIMULATOR MET 2029+ VERMOGENSWINSTBELASTING (REALISATIE)
+# =====================================================================
 def simulate_fire_with_tax_drag(
     start_capital: float,
     monthly_deposit: float,
     current_age: int,
     years: int,
     expected_return_pct: float,
+    dividend_yield_pct: float = 1.2,
+    annual_turnover_pct: float = 5.0,
     has_partner: bool = True,
-    switch_to_2029_regime: bool = True,
     tax_rate: float = 0.36,
     heffingsvrij_resultaat_pp: float = 1800.0,
+    forf_beleggen_pct: float = 6.00,
+    hvv_pp: float = 59357.0,
 ) -> pd.DataFrame:
     """
-    Vergelijkt vermogensopbouw onder 3 scenario's:
-      1. Bruto (geen Box 3)
-      2. Huidig Forfaitair Stelsel (6,00% forfait beleggingen)
-      3. Realistisch NL Pad (Forfaitair t/m 2028, vanaf 2029 Vermogensaanwasbelasting 36%)
+    Vergelijkt vermogensopbouw onder het aangenomen 2029+ Vermogenswinststelsel:
+      - T/m 2028: Overbruggingswet (forfaitair 6,00% op beleggingen).
+      - Per 1 jan 2029: Fiscale step-up (kostprijs = marktwaarde op 1-1-2029).
+      - Vanaf 2029: Alleen dividend + tussentijds gerealiseerde verkoopwinst (turnover) worden
+        jaarlijks belast (boven heffingsvrij resultaat). Ongerealiseerde koerswinst compoundt bruto door.
+      - Berekent portefeuillewaarde, netto waarde na latente belastingclaim, echte netto 4%-opname
+        én ter vergelijking het verworpen aanwasstelsel.
     """
     start_year = date.today().year
     mult = 2 if has_partner else 1
-    hvv_forf = 59357.0 * mult
+    hvv_forf = hvv_pp * mult
     hvr_2029 = heffingsvrij_resultaat_pp * mult
-    r_ann = expected_return_pct / 100.0
+
+    r_tot = expected_return_pct / 100.0
+    r_div = min(r_tot, max(0.0, dividend_yield_pct / 100.0))
+    r_price = max(0.0, r_tot - r_div)
+    turnover = max(0.0, min(1.0, annual_turnover_pct / 100.0))
     annual_add = monthly_deposit * 12.0
 
     v_inleg = start_capital
     v_bruto = start_capital
     v_forf = start_capital
-    v_2029 = start_capital
-    cum_tax_2029 = 0.0
+    v_aanwas = start_capital
+
+    v_winst = start_capital
+    cost_basis = start_capital
+    step_up_done = (start_year >= 2029)
+    cum_tax_winst = 0.0
 
     rows = []
     for y in range(1, years + 1):
         cal_year = start_year + y
         age = current_age + y
 
+        # 1. Eigen inleg & Bruto (0% Box 3)
         v_inleg += annual_add
-        v_bruto = (v_bruto + annual_add * 0.5) * (1.0 + r_ann) + annual_add * 0.5
+        v_bruto = (v_bruto + annual_add * 0.5) * (1.0 + r_tot) + annual_add * 0.5
 
-        jan1_forf = v_forf
-        grondslag_f = max(0.0, jan1_forf - hvv_forf)
-        aandeel_f = (grondslag_f / jan1_forf) if jan1_forf > 0 else 0.0
-        tax_f = (jan1_forf * 0.0600 * aandeel_f) * tax_rate
-        v_forf = (v_forf + annual_add * 0.5) * (1.0 + r_ann) + annual_add * 0.5 - tax_f
+        # 2. Referentie: Huidig Forfaitair stelsel doorgerekend
+        jan1_f = v_forf
+        gr_f = max(0.0, jan1_f - hvv_forf)
+        aand_f = (gr_f / jan1_f) if jan1_f > 0 else 0.0
+        tax_f = (jan1_f * (forf_beleggen_pct / 100.0) * aand_f) * tax_rate
+        v_forf = (v_forf + annual_add * 0.5) * (1.0 + r_tot) + annual_add * 0.5 - tax_f
 
-        jan1_29 = v_2029
-        gain_29 = (jan1_29 + annual_add * 0.5) * r_ann
-        if switch_to_2029_regime and cal_year >= 2029:
-            tax_29 = max(0.0, gain_29 - hvr_2029) * tax_rate
+        # 3. Referentie: Verworpen 2029+ Aanwasstelsel
+        jan1_a = v_aanwas
+        gain_a = (jan1_a + annual_add * 0.5) * r_tot
+        if cal_year >= 2029:
+            tax_a = max(0.0, gain_a - hvr_2029) * tax_rate
         else:
-            grondslag_29 = max(0.0, jan1_29 - hvv_forf)
-            aandeel_29 = (grondslag_29 / jan1_29) if jan1_29 > 0 else 0.0
-            tax_29 = (jan1_29 * 0.0600 * aandeel_29) * tax_rate
-        v_2029 = jan1_29 + annual_add + gain_29 - tax_29
-        cum_tax_2029 += tax_29
+            gr_a = max(0.0, jan1_a - hvv_forf)
+            aand_a = (gr_a / jan1_a) if jan1_a > 0 else 0.0
+            tax_a = (jan1_a * (forf_beleggen_pct / 100.0) * aand_a) * tax_rate
+        v_aanwas = jan1_a + annual_add + gain_a - tax_a
+
+        # 4. AANGENOMEN NL PAD: 2029+ VERMOGENSWINSTBELASTING (Realisatie)
+        if cal_year < 2029:
+            jan1_w = v_winst
+            gr_w = max(0.0, jan1_w - hvv_forf)
+            aand_w = (gr_w / jan1_w) if jan1_w > 0 else 0.0
+            tax_w = (jan1_w * (forf_beleggen_pct / 100.0) * aand_w) * tax_rate
+            v_winst = (v_winst + annual_add * 0.5) * (1.0 + r_tot) + annual_add * 0.5 - tax_w
+            cost_basis = v_winst  # Fiscale step-up op 1 jan 2029
+            cum_tax_winst += tax_w
+        else:
+            if not step_up_done:
+                cost_basis = v_winst
+                step_up_done = True
+
+            avg_base = v_winst + (annual_add * 0.5)
+            div_income = avg_base * r_div
+            price_gain = avg_base * r_price
+
+            v_pre_tax = v_winst + annual_add + price_gain + div_income
+            cost_basis += annual_add
+
+            unrealized_pool = max(0.0, (v_pre_tax - div_income) - cost_basis)
+            realized_gain = unrealized_pool * turnover
+
+            taxable_yr = max(0.0, (div_income + realized_gain) - hvr_2029)
+            tax_w = taxable_yr * tax_rate
+            cum_tax_winst += tax_w
+
+            v_winst = v_pre_tax - tax_w
+            cost_basis = min(v_winst, cost_basis + (div_income + realized_gain - tax_w))
+
+        latent_gain = max(0.0, v_winst - cost_basis)
+        latent_tax = latent_gain * tax_rate if cal_year >= 2029 else 0.0
+        v_winst_net = v_winst - latent_tax
+
+        # Echte netto 4%-opname per maand bij geleidelijke verkoop onder winstbelasting
+        gross_4pct_yr = v_winst * 0.04
+        gain_ratio = (latent_gain / v_winst) if v_winst > 0 else 0.0
+        taxable_on_4pct = max(0.0, (gross_4pct_yr * gain_ratio) - (hvr_2029 if cal_year >= 2029 else 0.0))
+        net_4pct_mnd = (gross_4pct_yr - (taxable_on_4pct * tax_rate)) / 12.0 if cal_year >= 2029 else (gross_4pct_yr / 12.0)
 
         rows.append({
             "Jaar": cal_year,
             "Leeftijd": age,
             "Eigen Inleg (€)": round(v_inleg, 0),
             "Bruto (Zonder Box 3)": round(v_bruto, 0),
-            "Forfaitair Stelsel": round(v_forf, 0),
-            "NL Pad (2029+ Aanwas)": round(v_2029, 0),
-            "Cumulatieve Box 3 (€)": round(cum_tax_2029, 0),
+            "Huidig Forfaitair": round(v_forf, 0),
+            "2029+ Winstbelasting (Portefeuille)": round(v_winst, 0),
+            "2029+ Winstbelasting (Netto na claim)": round(v_winst_net, 0),
+            "Verworpen: 2029+ Aanwas": round(v_aanwas, 0),
+            "Latente Claim (€)": round(latent_tax, 0),
+            "Betaalde Box 3 (€)": round(cum_tax_winst, 0),
+            "Netto 4% Opname (€/mnd)": round(net_4pct_mnd, 0),
         })
 
     return pd.DataFrame(rows)

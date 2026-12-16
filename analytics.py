@@ -1,0 +1,622 @@
+import math
+import numpy as np
+import pandas as pd
+from datetime import date
+
+from config import ETF_LOOKTHROUGH, KNOWN_TICKER_META
+
+
+# =====================================================================
+# 1. AVERAGE COST BASIS (1-OP-1 MET TRADE REPUBLIC BUY-IN)
+# =====================================================================
+def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | None], include_fees: bool = True) -> dict:
+    """
+    Speelt het volledige transactie-grootboek chronologisch af met Average Cost Basis (ACB).
+    Scheidt zuiver:
+      - Openstaande Inleg (Buy-in * Aantal) -> 1-op-1 met Trade Republic
+      - Ongerealiseerde Koerswinst -> Waarde - Openstaande Inleg (exact zoals TR)
+      - Gerealiseerde Winst -> op basis van verkochte aandelen tegen gemiddelde kostprijs
+      - Ontvangen Dividend -> apart bijgehouden
+    """
+    ledgers: dict[str, dict] = {}
+    dca_monthly: dict[str, dict[str, float]] = {}
+
+    for tx in sorted(transactions, key=lambda x: (x["date"], x.get("id", 0))):
+        t = tx["ticker"]
+        tt = tx["tx_type"]
+        shares = float(tx.get("shares", 0.0))
+        amt = float(tx.get("amount_eur", 0.0))
+        fee = float(tx.get("fee_eur", 0.0)) if include_fees else 0.0
+        a_cls = tx.get("asset_class", "STOCK")
+        dt = tx["date"]
+
+        if t not in ledgers:
+            ledgers[t] = {
+                "ticker": t,
+                "isin": tx.get("isin", ""),
+                "asset_class": a_cls,
+                "shares": 0.0,
+                "cost_basis_eur": 0.0,
+                "total_bought_eur": 0.0,
+                "total_sold_eur": 0.0,
+                "realized_pnl_eur": 0.0,
+                "dividends_eur": 0.0,
+                "first_buy_date": dt,
+            }
+
+        L = ledgers[t]
+        m_key = dt.strftime("%Y-%m")
+        cat = "ETF" if a_cls == "FUND" else "Aandeel"
+
+        if tt == "BUY":
+            buy_cost = amt + fee
+            L["shares"] += abs(shares)
+            L["cost_basis_eur"] += buy_cost
+            L["total_bought_eur"] += buy_cost
+            dca_monthly.setdefault(m_key, {"ETF": 0.0, "Aandeel": 0.0})
+            dca_monthly[m_key][cat] += buy_cost
+
+        elif tt == "SELL":
+            s_sold = abs(shares)
+            proceeds = max(0.0, amt - fee)
+            if L["shares"] > 1e-8:
+                avg_cost = L["cost_basis_eur"] / L["shares"]
+                effective_sold = min(s_sold, L["shares"])
+                cost_removed = avg_cost * effective_sold
+                L["shares"] = max(0.0, L["shares"] - s_sold)
+                L["cost_basis_eur"] = max(0.0, L["cost_basis_eur"] - cost_removed)
+                L["realized_pnl_eur"] += proceeds - cost_removed
+            else:
+                L["realized_pnl_eur"] += proceeds
+            L["total_sold_eur"] += proceeds
+            if L["shares"] < 1e-6:
+                L["shares"] = 0.0
+                L["cost_basis_eur"] = 0.0
+
+        elif tt == "DIVIDEND":
+            L["dividends_eur"] += abs(amt)
+
+        elif tt in ("SPLIT", "REVERSE_SPLIT", "MIGRATION"):
+            L["shares"] = max(0.0, L["shares"] + shares)
+
+    active_rows = []
+    closed_realized_eur = 0.0
+    total_realized_eur = 0.0
+    total_dividends_eur = 0.0
+    total_val_eur = 0.0
+    total_open_cost_eur = 0.0
+    total_day_eur = 0.0
+    total_expected_div_eur = 0.0
+    monthly_div = {m: 0.0 for m in range(1, 13)}
+    upcoming_events = []
+
+    for t, L in ledgers.items():
+        q = quotes.get(t) or {}
+        is_etf = (L["asset_class"] == "FUND") or (q.get("type") == "ETF") or (KNOWN_TICKER_META.get(t, {}).get("type") == "ETF")
+        total_realized_eur += L["realized_pnl_eur"]
+        total_dividends_eur += L["dividends_eur"]
+
+        if L["shares"] <= 1e-5:
+            closed_realized_eur += L["realized_pnl_eur"] + L["dividends_eur"]
+            continue
+
+        price_eur = float(q.get("live_price_eur", 0.0))
+        prev_eur = float(q.get("prev_close_eur", price_eur))
+        val_eur = L["shares"] * price_eur
+        open_cost = L["cost_basis_eur"]
+        avg_buy_in = open_cost / L["shares"] if L["shares"] > 0 else 0.0
+        unrealized_eur = val_eur - open_cost
+        unrealized_pct = (unrealized_eur / open_cost * 100.0) if open_cost > 0 else 0.0
+        total_pnl_eur = unrealized_eur + L["realized_pnl_eur"] + L["dividends_eur"]
+        day_eur = (price_eur - prev_eur) * L["shares"]
+
+        # Verwacht jaarlijks dividend in EUR
+        eur_rate = float(q.get("eur_rate", 1.0))
+        exp_div_eur = 0.0
+        if q.get("div_months"):
+            for dm in q["div_months"]:
+                pay = float(dm["amount_native"]) * L["shares"] * eur_rate
+                monthly_div[int(dm["month"])] += pay
+                exp_div_eur += pay
+        elif q.get("fallback_div_rate"):
+            exp_div_eur = float(q["fallback_div_rate"]) * L["shares"] * eur_rate
+        elif q.get("fallback_div_yield") and price_eur > 0:
+            exp_div_eur = val_eur * float(q["fallback_div_yield"])
+
+        yoc_pct = (exp_div_eur / open_cost * 100.0) if open_cost > 0 else 0.0
+        if q.get("next_earnings"):
+            upcoming_events.append({
+                "Datum": q["next_earnings"],
+                "Ticker": t,
+                "Bedrijf": q.get("name", t),
+                "Event": "📊 Kwartaalcijfers",
+            })
+
+        total_val_eur += val_eur
+        total_open_cost_eur += open_cost
+        total_day_eur += day_eur
+        total_expected_div_eur += exp_div_eur
+
+        active_rows.append({
+            "Ticker": t,
+            "ISIN": L["isin"],
+            "Naam": q.get("name") or KNOWN_TICKER_META.get(t, {}).get("name", t),
+            "Type": "ETF" if is_etf else "Aandeel",
+            "Sector": q.get("sector") or KNOWN_TICKER_META.get(t, {}).get("sector", "Overig"),
+            "Land": q.get("country") or KNOWN_TICKER_META.get(t, {}).get("country", "United States"),
+            "Valuta": q.get("currency", "EUR"),
+            "Aantal": round(L["shares"], 6),
+            "Buy-in (€)": round(avg_buy_in, 2),
+            "Open Inleg (€)": round(open_cost, 2),
+            "Koers (€)": round(price_eur, 2),
+            "Waarde (€)": round(val_eur, 2),
+            "TR Koerswinst (€)": round(unrealized_eur, 2),
+            "TR Winst (%)": round(unrealized_pct, 2),
+            "Gerealiseerd (€)": round(L["realized_pnl_eur"], 2),
+            "Ontv. Div (€)": round(L["dividends_eur"], 2),
+            "Totaal P&L (€)": round(total_pnl_eur, 2),
+            "Dag %": float(q.get("day_change_pct", 0.0)),
+            "Dag (€)": round(day_eur, 2),
+            "Verwacht Div/J (€)": round(exp_div_eur, 2),
+            "YoC (%)": round(yoc_pct, 2),
+            "Div CAGR (%)": float(q.get("div_cagr", 0.0)),
+            "Beta": q.get("beta"),
+            "Eerste Aankoop": L["first_buy_date"],
+        })
+
+    for row in active_rows:
+        row["Weging (%)"] = round((row["Waarde (€)"] / total_val_eur * 100.0), 2) if total_val_eur > 0 else 0.0
+    active_rows.sort(key=lambda r: r["Waarde (€)"], reverse=True)
+    upcoming_events.sort(key=lambda e: e["Datum"])
+
+    return {
+        "positions": active_rows,
+        "total_val_eur": total_val_eur,
+        "total_open_cost_eur": total_open_cost_eur,
+        "total_unrealized_eur": total_val_eur - total_open_cost_eur,
+        "total_realized_eur": total_realized_eur,
+        "closed_realized_eur": closed_realized_eur,
+        "total_dividends_eur": total_dividends_eur,
+        "total_wealth_gain_eur": (total_val_eur - total_open_cost_eur) + total_realized_eur + total_dividends_eur,
+        "total_day_eur": total_day_eur,
+        "total_expected_div_eur": total_expected_div_eur,
+        "monthly_div": monthly_div,
+        "dca_monthly": dca_monthly,
+        "upcoming_events": upcoming_events,
+    }
+
+
+# =====================================================================
+# 2. XIRR (MONEY-WEIGHTED RETURN)
+# =====================================================================
+def compute_xirr(transactions: list[dict], current_value_eur: float, include_fees: bool = True) -> float | None:
+    """Berekent geannualiseerd persoonlijk rendement (XIRR) via robuuste bisectie."""
+    if not transactions or current_value_eur <= 0:
+        return None
+
+    flows: list[tuple[date, float]] = []
+    for tx in transactions:
+        tt = tx["tx_type"]
+        amt = float(tx.get("amount_eur", 0.0))
+        fee = float(tx.get("fee_eur", 0.0)) if include_fees else 0.0
+        dt = tx["date"]
+        if tt == "BUY" and amt > 0:
+            flows.append((dt, -(amt + fee)))
+        elif tt == "SELL" and amt > 0:
+            flows.append((dt, max(0.0, amt - fee)))
+        elif tt == "DIVIDEND" and amt > 0:
+            flows.append((dt, amt))
+
+    if not flows:
+        return None
+    today = date.today()
+    flows.append((today, float(current_value_eur)))
+    t0 = min(f[0] for f in flows)
+    if (today - t0).days < 14:
+        return None
+
+    def _npv(rate: float) -> float:
+        total = 0.0
+        for dt, cf in flows:
+            yrs = (dt - t0).days / 365.25
+            total += cf / ((1.0 + rate) ** yrs)
+        return total
+
+    lo, hi = -0.95, 5.0
+    f_lo, f_hi = _npv(lo), _npv(hi)
+    if f_lo * f_hi > 0:
+        return None
+
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        f_mid = _npv(mid)
+        if abs(f_mid) < 1e-4:
+            return round(mid * 100.0, 2)
+        if f_lo * f_mid <= 0:
+            hi, f_hi = mid, f_mid
+        else:
+            lo, f_lo = mid, f_mid
+    return round(((lo + hi) / 2.0) * 100.0, 2)
+
+
+# =====================================================================
+# 3. ZUIVERE HISTORISCHE TWR, DCA-BENCHMARK & RISICOMETRIEKEN
+# =====================================================================
+def compute_historical_performance_and_benchmark(
+    transactions: list[dict],
+    hist_eur_df: pd.DataFrame,
+    benchmark_ticker: str = "VWCE.DE",
+    scope: str = "ALL",
+    risk_free_pct: float = 2.5,
+) -> dict | None:
+    """
+    Speelt ALLE transacties (ook gesloten posities -> geen survivorship bias) dag-voor-dag af
+    op historische EUR-slotkoersen. Berekent TWR, DCA-benchmark, Max Drawdown, Volatiliteit, Sharpe & Sortino.
+    """
+    if not transactions or hist_eur_df.empty or benchmark_ticker not in hist_eur_df.columns:
+        return None
+
+    scoped_tx = [
+        t for t in transactions
+        if (scope == "ALL") or (scope == "STOCKS_ONLY" and t.get("asset_class") != "FUND")
+    ]
+    if not scoped_tx:
+        return None
+
+    idx = hist_eur_df.index
+    bm_series = hist_eur_df[benchmark_ticker].ffill().bfill()
+    tx_by_day: dict[pd.Timestamp, list[dict]] = {}
+    for tx in scoped_tx:
+        ts = pd.Timestamp(tx["date"])
+        if ts < idx[0]:
+            ts = idx[0]
+        elif ts > idx[-1]:
+            ts = idx[-1]
+        tx_by_day.setdefault(ts, []).append(tx)
+
+    holdings: dict[str, float] = {}
+    fallback_cost: dict[str, float] = {}
+    cum_div = 0.0
+    cum_net_invested = 0.0
+    bm_units = 0.0
+
+    dates, port_vals, bm_vals, net_inlegs, daily_twr_rets = [], [], [], [], []
+    prev_total_val = 0.0
+
+    for d in idx:
+        ext_cf_today = 0.0
+        div_today = 0.0
+        bm_p = float(bm_series.loc[d])
+
+        for tx in tx_by_day.get(d, []):
+            t = tx["ticker"]
+            tt = tx["tx_type"]
+            sh = float(tx.get("shares", 0.0))
+            amt = float(tx.get("amount_eur", 0.0))
+            if tt == "BUY":
+                holdings[t] = holdings.get(t, 0.0) + abs(sh)
+                fallback_cost[t] = fallback_cost.get(t, 0.0) + amt
+                ext_cf_today += amt
+                cum_net_invested += amt
+                if bm_p > 0:
+                    bm_units += amt / bm_p
+            elif tt == "SELL":
+                holdings[t] = max(0.0, holdings.get(t, 0.0) - abs(sh))
+                fallback_cost[t] = max(0.0, fallback_cost.get(t, 0.0) - amt)
+                ext_cf_today -= amt
+                cum_net_invested -= amt
+                if bm_p > 0:
+                    bm_units = max(0.0, bm_units - (amt / bm_p))
+            elif tt == "DIVIDEND":
+                cum_div += abs(amt)
+                div_today += abs(amt)
+            elif tt in ("SPLIT", "REVERSE_SPLIT", "MIGRATION"):
+                holdings[t] = max(0.0, holdings.get(t, 0.0) + sh)
+
+        pv = 0.0
+        for t, qty in holdings.items():
+            if qty <= 1e-6:
+                continue
+            if t in hist_eur_df.columns and not pd.isna(hist_eur_df.at[d, t]):
+                pv += qty * float(hist_eur_df.at[d, t])
+            else:
+                pv += fallback_cost.get(t, 0.0)
+
+        total_wealth_d = pv + cum_div
+        if prev_total_val > 50.0:
+            # TWR dagrendement: corrigeer voor externe stortingen/onttrekkingen
+            r_d = ((total_wealth_d - ext_cf_today) / prev_total_val) - 1.0
+            if -0.25 < r_d < 0.25:
+                daily_twr_rets.append(r_d)
+        prev_total_val = total_wealth_d
+
+        if cum_net_invested > 0 or total_wealth_d > 0:
+            dates.append(d)
+            port_vals.append(total_wealth_d)
+            bm_vals.append(bm_units * bm_p)
+            net_inlegs.append(cum_net_invested)
+
+    if not dates:
+        return None
+
+    df_curve = pd.DataFrame({
+        "Datum": dates,
+        "Netto Inleg (€)": net_inlegs,
+        "DCA Benchmark (€)": bm_vals,
+        "Jouw Portefeuille (€)": port_vals,
+    })
+
+    # TWR, Drawdown, Volatiliteit, Sharpe, Sortino
+    r_arr = np.array(daily_twr_rets, dtype=float)
+    if len(r_arr) >= 10:
+        cum_twr_curve = np.cumprod(1.0 + r_arr)
+        twr_total_pct = (cum_twr_curve[-1] - 1.0) * 100.0
+        peaks = np.maximum.accumulate(cum_twr_curve)
+        drawdowns = (cum_twr_curve - peaks) / peaks
+        max_dd_pct = float(drawdowns.min() * 100.0)
+
+        ann_vol = float(np.std(r_arr, ddof=1) * math.sqrt(252) * 100.0)
+        ann_ret = float(((cum_twr_curve[-1]) ** (252.0 / len(r_arr)) - 1.0) * 100.0)
+        sharpe = (ann_ret - risk_free_pct) / ann_vol if ann_vol > 0.1 else 0.0
+
+        downside = r_arr[r_arr < 0]
+        down_vol = float(np.std(downside, ddof=1) * math.sqrt(252) * 100.0) if len(downside) > 2 else ann_vol
+        sortino = (ann_ret - risk_free_pct) / down_vol if down_vol > 0.1 else 0.0
+    else:
+        twr_total_pct = max_dd_pct = ann_vol = ann_ret = sharpe = sortino = 0.0
+
+    # Benchmark TWR over exact dezelfde periode
+    bm_window = bm_series.loc[dates[0]:dates[-1]]
+    bm_twr_pct = ((float(bm_window.iloc[-1]) / float(bm_window.iloc[0])) - 1.0) * 100.0 if float(bm_window.iloc[0]) > 0 else 0.0
+
+    return {
+        "df": df_curve,
+        "port_final_eur": float(port_vals[-1]),
+        "bm_final_eur": float(bm_vals[-1]),
+        "net_inleg_eur": float(net_inlegs[-1]),
+        "twr_total_pct": round(twr_total_pct, 2),
+        "bm_twr_pct": round(bm_twr_pct, 2),
+        "twr_alpha_pct": round(twr_total_pct - bm_twr_pct, 2),
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "volatility_pct": round(ann_vol, 2),
+        "sharpe": round(sharpe, 2),
+        "sortino": round(sortino, 2),
+    }
+
+
+# =====================================================================
+# 4. LOOK-THROUGH ALLOCATIE, VALUTA-EXPOSURE & CORRELATIE-CLUSTERS
+# =====================================================================
+def compute_lookthrough_allocations(positions: list[dict]) -> tuple[dict, dict, dict]:
+    """Telt onderliggende ETF-regio's, sectoren en valuta op bij losse aandelen."""
+    regions, sectors, currencies = {}, {}, {}
+    etf_prof = ETF_LOOKTHROUGH["DEFAULT_WORLD"]
+
+    def _map_country_to_region(cnt: str) -> str:
+        if cnt == "United States":
+            return "United States"
+        if cnt in ("Netherlands", "Germany", "Denmark", "Spain", "France", "United Kingdom", "Switzerland"):
+            return "Europe"
+        if cnt in ("China", "South Korea", "Singapore", "Taiwan", "India"):
+            return "China & EM Asia"
+        if cnt == "Japan":
+            return "Japan"
+        return "Overig Wereld"
+
+    for p in positions:
+        val = float(p["Waarde (€)"])
+        if val <= 0:
+            continue
+        if p["Type"] == "ETF":
+            for r_k, w in etf_prof["regions"].items():
+                regions[r_k] = regions.get(r_k, 0.0) + val * w
+            for s_k, w in etf_prof["sectors"].items():
+                sectors[s_k] = sectors.get(s_k, 0.0) + val * w
+            for c_k, w in etf_prof["currencies"].items():
+                currencies[c_k] = currencies.get(c_k, 0.0) + val * w
+        else:
+            reg = _map_country_to_region(p["Land"])
+            regions[reg] = regions.get(reg, 0.0) + val
+            sec = p["Sector"]
+            sectors[sec] = sectors.get(sec, 0.0) + val
+            cur = p["Valuta"]
+            currencies[cur] = currencies.get(cur, 0.0) + val
+
+    return regions, sectors, currencies
+
+
+def compute_correlation_clusters(hist_eur_df: pd.DataFrame, top_tickers: list[str], threshold: float = 0.72) -> tuple[pd.DataFrame | None, list[dict]]:
+    cols = [t for t in top_tickers if t in hist_eur_df.columns]
+    if len(cols) < 2:
+        return None, []
+    sub = hist_eur_df[cols].tail(252).pct_change().dropna(how="all")
+    corr = sub.corr()
+    clusters = []
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            v = float(corr.iloc[i, j])
+            if not math.isnan(v) and v >= threshold:
+                clusters.append({"Paar": f"{cols[i]} ↔ {cols[j]}", "Correlatie": round(v, 2)})
+    clusters.sort(key=lambda x: x["Correlatie"], reverse=True)
+    return corr, clusters
+
+
+# =====================================================================
+# 5. WEKELIJKSE DCA- & HERBALANCERINGS-ASSISTENT
+# =====================================================================
+def compute_dca_plan(
+    positions: list[dict],
+    deposit_eur: float,
+    target_etf_pct: float = 25.0,
+    max_cap_pct: float = 10.0,
+    wishlist_in_zone: list[dict] | None = None,
+) -> dict:
+    total_now = sum(p["Waarde (€)"] for p in positions)
+    total_after = total_now + deposit_eur
+    etf_now = sum(p["Waarde (€)"] for p in positions if p["Type"] == "ETF")
+    curr_etf_pct = (etf_now / total_now * 100.0) if total_now > 0 else 0.0
+
+    # Hoeveel naar Core ETF om richting target_etf_pct te sturen?
+    target_etf_eur_after = total_after * (target_etf_pct / 100.0)
+    etf_gap = target_etf_eur_after - etf_now
+    recommended_etf_eur = round(max(0.0, min(deposit_eur, etf_gap)), 0)
+    recommended_stocks_eur = round(max(0.0, deposit_eur - recommended_etf_eur), 0)
+
+    # Cap-bewaking voor losse aandelen
+    over_cap = []
+    room_candidates = []
+    for p in positions:
+        if p["Type"] != "Aandeel":
+            continue
+        cap_eur = total_after * (max_cap_pct / 100.0)
+        room = cap_eur - p["Waarde (€)"]
+        if p["Weging (%)"] > max_cap_pct:
+            over_cap.append({
+                "Ticker": p["Ticker"],
+                "Naam": p["Naam"],
+                "Weging (%)": p["Weging (%)"],
+                "Te veel (€)": round(p["Waarde (€)"] - (total_now * max_cap_pct / 100.0), 0),
+            })
+        elif room > 25:
+            room_candidates.append({
+                "Ticker": p["Ticker"],
+                "Naam": p["Naam"],
+                "Weging (%)": p["Weging (%)"],
+                "Ruimte tot Cap (€)": round(room, 0),
+                "TR Winst (%)": p["TR Winst (%)"],
+            })
+
+    # Sorteer kandidaten: licht onderwogen posities met meeste ruimte bovenaan
+    room_candidates.sort(key=lambda x: x["Weging (%)"])
+
+    return {
+        "curr_etf_pct": round(curr_etf_pct, 1),
+        "target_etf_pct": target_etf_pct,
+        "recommended_etf_eur": recommended_etf_eur,
+        "recommended_stocks_eur": recommended_stocks_eur,
+        "over_cap": over_cap,
+        "candidates": room_candidates[:6],
+        "wishlist_hits": wishlist_in_zone or [],
+    }
+
+
+# =====================================================================
+# 6. QUALITY SCORECARD (4 PIJLERS) & REVERSE-DCF
+# =====================================================================
+def compute_quality_scorecard(fund: dict) -> dict:
+    m = fund.get("metrics", {})
+
+    def _val(k):
+        return m.get(k, (None, "N/A"))[0]
+
+    # 1. Winstgevendheid (ROIC, FCF-marge, Nettomarge)
+    p_prof, p_prof_n = 0.0, 0
+    roic, fcf_m, margin = _val("roic"), _val("fcf_margin"), _val("margin")
+    if roic is not None:
+        p_prof += 10.0 if roic >= 20 else 8.0 if roic >= 14 else 6.0 if roic >= 8 else 3.0
+        p_prof_n += 1
+    if fcf_m is not None:
+        p_prof += 10.0 if fcf_m >= 20 else 8.0 if fcf_m >= 12 else 5.5 if fcf_m >= 5 else 2.5
+        p_prof_n += 1
+    if margin is not None:
+        p_prof += 9.5 if margin >= 20 else 7.5 if margin >= 12 else 5.0 if margin >= 5 else 2.5
+        p_prof_n += 1
+    score_prof = round(p_prof / p_prof_n, 1) if p_prof_n else 5.0
+
+    # 2. Balans (Net Debt/EBITDA, Interest Coverage, Current Ratio)
+    p_bal, p_bal_n = 0.0, 0
+    nd_eb, ic, cr = _val("net_debt_ebitda"), _val("interest_coverage"), _val("cr")
+    if nd_eb is not None:
+        p_bal += 10.0 if nd_eb <= 0.0 else 8.5 if nd_eb <= 1.5 else 6.0 if nd_eb <= 3.0 else 2.5
+        p_bal_n += 1
+    if ic is not None:
+        p_bal += 10.0 if ic >= 15 else 8.0 if ic >= 6 else 5.0 if ic >= 2.5 else 2.0
+        p_bal_n += 1
+    if cr is not None:
+        p_bal += 9.0 if cr >= 1.5 else 6.5 if cr >= 1.0 else 3.0
+        p_bal_n += 1
+    score_bal = round(p_bal / p_bal_n, 1) if p_bal_n else 5.0
+
+    # 3. Groei (Omzet 3J CAGR, FCF 3J CAGR, EPS next 5Y)
+    p_gro, p_gro_n = 0.0, 0
+    for g in (fund.get("rev_cagr_3y"), fund.get("fcf_cagr_3y"), fund.get("eps_next_5y")):
+        if g is not None:
+            p_gro += 10.0 if g >= 18 else 8.0 if g >= 10 else 6.0 if g >= 4 else 3.0
+            p_gro_n += 1
+    score_gro = round(p_gro / p_gro_n, 1) if p_gro_n else 5.0
+
+    # 4. Waardering (FCF Yield, Forward P/E)
+    p_val, p_val_n = 0.0, 0
+    fy, fpe = _val("fcf_yield"), _val("forward_pe") or _val("pe")
+    if fy is not None:
+        p_val += 9.5 if fy >= 5.5 else 7.5 if fy >= 3.5 else 5.5 if fy >= 2.0 else 3.0
+        p_val_n += 1
+    if fpe is not None and fpe > 0:
+        p_val += 9.5 if fpe <= 15 else 7.5 if fpe <= 24 else 5.5 if fpe <= 35 else 3.0
+        p_val_n += 1
+    score_val = round(p_val / p_val_n, 1) if p_val_n else 5.0
+
+    total = round((score_prof * 0.35) + (score_bal * 0.20) + (score_gro * 0.25) + (score_val * 0.20), 1)
+    return {
+        "total": total,
+        "pillars": {
+            "Winstgevendheid & Moat": score_prof,
+            "Balans & Veiligheid": score_bal,
+            "Groei (Omzet/FCF)": score_gro,
+            "Waardering": score_val,
+        },
+    }
+
+
+def compute_reverse_dcf(
+    market_cap: float | None,
+    fcf_latest: float | None,
+    discount_rate_pct: float = 10.0,
+    terminal_multiple: float = 18.0,
+    years: int = 10,
+) -> float | None:
+    """
+    Lost op welke jaarlijkse FCF-groei (%) de beurskoers vandaag inprijst
+    gegeven vereist rendement (discount_rate_pct) en exit-multiple na `years` jaar.
+    """
+    if not market_cap or not fcf_latest or market_cap <= 0 or fcf_latest <= 0:
+        return None
+    r = discount_rate_pct / 100.0
+
+    def _pv(g: float) -> float:
+        pv_sum = 0.0
+        fcf_t = fcf_latest
+        for t in range(1, years + 1):
+            fcf_t *= (1.0 + g)
+            pv_sum += fcf_t / ((1.0 + r) ** t)
+        term_val = (fcf_t * terminal_multiple) / ((1.0 + r) ** years)
+        return pv_sum + term_val
+
+    lo, hi = -0.35, 0.75
+    if _pv(lo) > market_cap:
+        return round(lo * 100.0, 1)
+    if _pv(hi) < market_cap:
+        return round(hi * 100.0, 1)
+
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        if _pv(mid) < market_cap:
+            lo = mid
+        else:
+            hi = mid
+    return round(((lo + hi) / 2.0) * 100.0, 1)
+
+
+def compute_sensitivity_matrix(market_cap: float | None, fcf_latest: float | None, years: int = 10) -> pd.DataFrame | None:
+    if not market_cap or not fcf_latest or market_cap <= 0 or fcf_latest <= 0:
+        return None
+    rates = [8.0, 9.0, 10.0, 11.0, 12.0]
+    multiples = [12.0, 15.0, 18.0, 22.0, 25.0]
+    rows = []
+    for r in rates:
+        row = {"Vereist Rendement": f"{r:.0f}%"}
+        for m in multiples:
+            g = compute_reverse_dcf(market_cap, fcf_latest, discount_rate_pct=r, terminal_multiple=m, years=years)
+            row[f"Exit {m:.0f}x FCF"] = f"{g:+.1f}%/jr" if g is not None else "N/A"
+        rows.append(row)
+    return pd.DataFrame(rows)

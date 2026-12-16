@@ -16,9 +16,36 @@ DEFAULT_SETTINGS = {
     "target_etf_pct": 25.0,
     "max_position_cap_pct": 10.0,
     "weekly_dca_eur": 250.0,
-    "default_benchmark": "VWCE.DE",
+    "default_benchmark": "WEBN.DE",
     "risk_free_rate_pct": 2.5,
     "include_fees_in_cost": True,
+    "prefer_eur_xetra": True,
+}
+
+# Directe Europese EUR-noteringen (Xetra/Frankfurt) voor 1-op-1 aansluiting op Trade Republic
+TICKER_TO_EUR_XETRA = {
+    "MSFT": "MSF.DE",
+    "AMZN": "AMZ.DE",
+    "GOOGL": "ABEA.DE",
+    "NVDA": "NVD.DE",
+    "AMD": "AMD.DE",
+    "ORCL": "ORC.DE",
+    "CRM": "FOO.DE",
+    "NOW": "4S0.DE",
+    "LLY": "LLY.DE",
+    "JNJ": "JNJ.DE",
+    "PYPL": "2PP.DE",
+    "PEP": "PEP.DE",
+    "PFE": "PFE.DE",
+    "BABA": "AHLA.DE",
+    "JD": "013A.DE",
+    "BIDU": "B1C.DE",
+    "TCEHY": "NNND.DE",
+    "NOVO-B.CO": "NOVC.DE",
+    "PDD": "0DD.F",
+    "DIS": "WDP.DE",
+    "INTC": "INL.DE",
+    "NKE": "NKE.DE",
 }
 
 # Mapping van Europese/Xetra tickers naar US-equivalent voor Finviz & rijke fundamentals
@@ -28,19 +55,19 @@ EU_TO_US_MAP = {
     "SIE.DE": "SIEGY", "ALV.DE": "ALIZY", "AIR.PA": "EADSY", "MC.PA": "LVMUY",
     "OR.PA": "LRLCY", "ASML.AS": "ASML", "PHIA.AS": "PHG", "INGA.AS": "ING",
     "MT.AS": "MT", "2PP.DE": "PYPL", "NOVO-B.CO": "NVO", "NOVO-B.DE": "NVO",
-    "BESI.AS": "BESIY", "0DD.F": "PDD", "SHELL.AS": "SHEL", "WKL.AS": "WTKWY",
-    "9PDA.DU": "PROSY", "PRX.AS": "PROSY", "ADYEN.AS": "ADYEY", "ASM.AS": "ASMIY",
-    "TKWY.AS": "JTKWY", "SAP.DE": "SAP", "SAN.PA": "SNY", "TTE.PA": "TTE",
-    "AZN.L": "AZN", "HSBA.L": "HSBC", "BP.L": "BP", "RIO.L": "RIO",
+    "NOVC.DE": "NVO", "BESI.AS": "BESIY", "0DD.F": "PDD", "SHELL.AS": "SHEL",
+    "WKL.AS": "WTKWY", "9PDA.DU": "PROSY", "PRX.AS": "PROSY", "ADYEN.AS": "ADYEY",
+    "ASM.AS": "ASMIY", "TKWY.AS": "JTKWY", "SAP.DE": "SAP", "SAN.PA": "SNY",
+    "TTE.PA": "TTE", "AZN.L": "AZN", "HSBA.L": "HSBC", "BP.L": "BP", "RIO.L": "RIO",
     "REL.L": "RELX", "REN.AS": "RELX", "NESN.SW": "NSRGY", "ROG.SW": "RHHBY",
     "NOVN.SW": "NVS", "MSF.DE": "MSFT", "AMZ.DE": "AMZN", "ABEA.DE": "GOOGL",
     "NVD.DE": "NVDA", "AMD.DE": "AMD", "ORC.DE": "ORCL", "FOO.DE": "CRM",
     "4S0.DE": "NOW", "LLY.DE": "LLY", "PEP.DE": "PEP", "PFE.DE": "PFE",
     "JNJ.DE": "JNJ", "AHLA.DE": "BABA", "013A.DE": "JD", "B1C.DE": "BIDU",
-    "NNND.DE": "TCEHY", "SSUN.F": "SSNLF",
+    "NNND.DE": "TCEHY", "SSUN.F": "SSNLF", "WDP.DE": "DIS", "INL.DE": "INTC",
+    "NKE.DE": "NKE",
 }
 
-# Standaard ISIN -> Yahoo Finance ticker (uitbreidbaar in de UI)
 ISIN_TO_YF = {
     "IE00BK5BQT80": "VWCE.DE",
     "IE0003XJA0J9": "WEBN.DE",
@@ -125,7 +152,6 @@ KNOWN_TICKER_META = {
     "LAZR": {"sector": "Consumer Cyclical", "country": "United States", "name": "Luminar"},
 }
 
-# Look-Through benadering voor All-World ETF's (FTSE All-World / Solactive Global)
 ETF_LOOKTHROUGH = {
     "DEFAULT_WORLD": {
         "regions": {

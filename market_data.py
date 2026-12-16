@@ -5,6 +5,7 @@ import pandas as pd
 import yfinance as yf
 import streamlit as st
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
@@ -16,6 +17,28 @@ from config import (
     TICKER_TO_EUR_XETRA,
     YAHOO_SEARCH_URL,
 )
+
+CET_TZ = ZoneInfo("Europe/Amsterdam")
+
+_COUNTRY_FIN_CURRENCY = {
+    "Netherlands": "EUR",
+    "Germany": "EUR",
+    "France": "EUR",
+    "Spain": "EUR",
+    "Italy": "EUR",
+    "Belgium": "EUR",
+    "Finland": "EUR",
+    "Ireland": "EUR",
+    "Denmark": "DKK",
+    "Switzerland": "CHF",
+    "United Kingdom": "GBP",
+    "China": "CNY",
+    "South Korea": "KRW",
+    "Japan": "JPY",
+    "United States": "USD",
+    "Singapore": "USD",
+    "Chile": "USD",
+}
 
 
 def infer_currency_from_ticker(ticker: str) -> str:
@@ -75,6 +98,34 @@ def resolve_sector_country(ticker: str, info_dict: dict, is_etf: bool = False) -
     return sec, cnt
 
 
+def _infer_statement_currency(ticker: str, info: dict, fallback_curr: str) -> str:
+    fc = info.get("financialCurrency")
+    if fc:
+        return str(fc).strip().upper()
+    cnt = info.get("country") or KNOWN_TICKER_META.get(ticker, {}).get("country")
+    if cnt in _COUNTRY_FIN_CURRENCY:
+        return _COUNTRY_FIN_CURRENCY[cnt]
+    return fallback_curr
+
+
+def _format_market_ts(ts_val) -> tuple[float, str]:
+    if not ts_val:
+        return 0.0, "Onbekend"
+    try:
+        if isinstance(ts_val, (int, float)) and ts_val > 1e8:
+            dt_cet = datetime.fromtimestamp(float(ts_val), tz=CET_TZ)
+        elif hasattr(ts_val, "to_pydatetime"):
+            dt_raw = ts_val.to_pydatetime()
+            dt_cet = dt_raw.astimezone(CET_TZ) if dt_raw.tzinfo else dt_raw.replace(tzinfo=CET_TZ)
+        else:
+            return 0.0, "Onbekend"
+        now_cet = datetime.now(CET_TZ)
+        lbl = dt_cet.strftime("%H:%M") if dt_cet.date() == now_cet.date() else dt_cet.strftime("%d-%m %H:%M")
+        return dt_cet.timestamp(), lbl
+    except Exception:
+        return 0.0, "Onbekend"
+
+
 # =====================================================================
 # 1. LIVE & HISTORISCHE VALUTA (EUR-BASIS)
 # =====================================================================
@@ -99,7 +150,8 @@ def get_currency_rate(from_curr: str, to_curr: str = "EUR") -> float:
         except Exception:
             continue
 
-    return (FALLBACK_EUR_RATES.get(fc_up, 1.0) / FALLBACK_EUR_RATES.get(tc_up, 1.0)) * factor
+    extra_rates = {**FALLBACK_EUR_RATES, "KRW": 0.00067, "TWD": 0.029}
+    return (extra_rates.get(fc_up, 1.0) / extra_rates.get(tc_up, 1.0)) * factor
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -177,7 +229,7 @@ def fetch_historical_prices_and_fx(tickers_tuple: tuple[str, ...], start_date_st
 
 
 # =====================================================================
-# 2. BATCH LIVE QUOTES (MET OPTIONELE XETRA/EUR-VOORKEUR + FALLBACK)
+# 2. TIJDSLOT-GESTUURDE LIVE QUOTES (NOOIT MEER BEVROREN 17:30 XETRA)
 # =====================================================================
 def _calc_div_cagr(divs: pd.Series) -> float:
     try:
@@ -195,30 +247,63 @@ def _calc_div_cagr(divs: pd.Series) -> float:
     return 0.0
 
 
-def _try_fetch_xetra_eur_quote(eur_ticker: str) -> tuple[float | None, float | None]:
-    """Haalt directe Europese EUR-koers op (zoals Trade Republic / Xetra) met strikte versheidscheck."""
+def _try_fetch_xetra_eur_quote(eur_ticker: str) -> tuple[float | None, float | None, float, str]:
+    """Haalt directe Europese EUR-koers op inclusief exacte handelstimestamp."""
     try:
         tk_eu = yf.Ticker(eur_ticker)
-        fi = tk_eu.fast_info
-        p = getattr(fi, "last_price", None)
-        prev = getattr(fi, "previous_close", None)
-        curr = getattr(fi, "currency", None)
-        if p and float(p) > 0 and (curr is None or str(curr).upper() == "EUR"):
-            return float(p), float(prev) if prev else float(p)
-        h = tk_eu.history(period="5d")
-        if h is not None and not h.empty:
-            last_dt = h.index[-1]
-            if getattr(last_dt, "tzinfo", None) is not None:
-                last_dt = last_dt.tz_localize(None)
-            # Alleen accepteren als de Duitse notering recent verhandeld is (max 4 dagen oud)
-            if (datetime.now() - last_dt.to_pydatetime()).days <= 4:
-                p_h = float(h["Close"].iloc[-1])
-                prev_h = float(h["Close"].iloc[-2]) if len(h) > 1 else p_h
-                if p_h > 0:
-                    return p_h, prev_h
+        p = prev = None
+        ts_epoch = 0.0
+        ts_lbl = "Onbekend"
+
+        try:
+            fi = tk_eu.fast_info
+            curr = getattr(fi, "currency", None)
+            if curr is None or str(curr).upper() == "EUR":
+                p = getattr(fi, "last_price", None)
+                prev = getattr(fi, "previous_close", None)
+        except Exception:
+            pass
+
+        try:
+            h_intra = tk_eu.history(period="5d", interval="1h")
+            if h_intra is not None and not h_intra.empty:
+                ts_epoch, ts_lbl = _format_market_ts(h_intra.index[-1])
+                if not p:
+                    p = float(h_intra["Close"].dropna().iloc[-1])
+        except Exception:
+            pass
+
+        if not p:
+            h = tk_eu.history(period="5d")
+            if h is not None and not h.empty:
+                p = float(h["Close"].dropna().iloc[-1])
+                prev = float(h["Close"].dropna().iloc[-2]) if len(h) > 1 else p
+                if ts_epoch == 0.0:
+                    ts_epoch, ts_lbl = _format_market_ts(h.index[-1])
+
+        if p and float(p) > 0:
+            return float(p), float(prev) if prev else float(p), ts_epoch, ts_lbl
     except Exception:
         pass
-    return None, None
+    return None, None, 0.0, "Onbekend"
+
+
+def _is_us_market_window_cet() -> bool:
+    """Wall Street is open van 15:30 tot 22:30 CET (ma-vr); Xetra sluit om 17:30 CET."""
+    now_cet = datetime.now(CET_TZ)
+    if now_cet.weekday() >= 5:
+        return False
+    h_dec = now_cet.hour + (now_cet.minute / 60.0)
+    return 15.5 <= h_dec <= 22.5
+
+
+def _is_eu_only_window_cet() -> bool:
+    """Europa open terwijl VS nog dicht is: 08:00 tot 15:30 CET (ma-vr)."""
+    now_cet = datetime.now(CET_TZ)
+    if now_cet.weekday() >= 5:
+        return False
+    h_dec = now_cet.hour + (now_cet.minute / 60.0)
+    return 8.0 <= h_dec < 15.5
 
 
 def _fetch_single_quote(ticker: str, prefer_eur_xetra: bool = True) -> dict | None:
@@ -251,12 +336,26 @@ def _fetch_single_quote(ticker: str, prefer_eur_xetra: bool = True) -> dict | No
 
         price = info.get("currentPrice") or info.get("regularMarketPrice") or fi_price or info.get("regularMarketPreviousClose")
         prev_close = info.get("regularMarketPreviousClose") or fi_prev
+        primary_ts, primary_ts_lbl = _format_market_ts(info.get("regularMarketTime"))
+
+        if not price or primary_ts == 0.0:
+            try:
+                h_i = tk.history(period="5d", interval="1h")
+                if h_i is not None and not h_i.empty:
+                    if not price:
+                        price = float(h_i["Close"].dropna().iloc[-1])
+                    if primary_ts == 0.0:
+                        primary_ts, primary_ts_lbl = _format_market_ts(h_i.index[-1])
+            except Exception:
+                pass
 
         if not price:
             h = tk.history(period="5d")
             if h is not None and not h.empty:
-                price = float(h["Close"].iloc[-1])
-                prev_close = float(h["Close"].iloc[-2]) if len(h) > 1 else price
+                price = float(h["Close"].dropna().iloc[-1])
+                prev_close = float(h["Close"].dropna().iloc[-2]) if len(h) > 1 else price
+                if primary_ts == 0.0:
+                    primary_ts, primary_ts_lbl = _format_market_ts(h.index[-1])
         if not price:
             return None
 
@@ -270,16 +369,24 @@ def _fetch_single_quote(ticker: str, prefer_eur_xetra: bool = True) -> dict | No
         eur_rate = get_currency_rate(raw_curr, "EUR")
         price_eur = float(price) * eur_rate
         prev_eur = float(prev_close) * eur_rate if prev_close else price_eur
-        quote_source = ticker
+        quote_source = f"{ticker} (Live FX)" if raw_curr != "EUR" else ticker
+        quote_time_lbl = primary_ts_lbl
 
-        # Optioneel: pak directe Xetra EUR-koers als die binnen realistische bandbreedte (±12%) van US×FX ligt
+        # Tijdslot-gestuurde keuze voor niet-EUR aandelen:
+        # - 08:00-15:30 CET: pak Xetra EUR (VS is dicht)
+        # - 15:30-22:30 CET: blijf op live US × EUR/USD (Xetra sluit 17:30!)
+        # - Buiten beursuren: pak de meest recente timestamp
         if prefer_eur_xetra and raw_curr != "EUR" and ticker in TICKER_TO_EUR_XETRA:
-            eu_sym = TICKER_TO_EUR_XETRA[ticker]
-            eu_p, eu_prev = _try_fetch_xetra_eur_quote(eu_sym)
-            if eu_p and price_eur > 0 and (0.88 <= (eu_p / price_eur) <= 1.12):
-                price_eur = eu_p
-                prev_eur = eu_prev if eu_prev else eu_p
-                quote_source = eu_sym
+            us_live_now = _is_us_market_window_cet() and raw_curr == "USD"
+            if not us_live_now:
+                eu_sym = TICKER_TO_EUR_XETRA[ticker]
+                eu_p, eu_prev, eu_ts, eu_ts_lbl = _try_fetch_xetra_eur_quote(eu_sym)
+                if eu_p and price_eur > 0 and (0.88 <= (eu_p / price_eur) <= 1.12):
+                    if _is_eu_only_window_cet() or (eu_ts >= primary_ts - 600):
+                        price_eur = eu_p
+                        prev_eur = eu_prev if eu_prev else eu_p
+                        quote_source = eu_sym
+                        quote_time_lbl = eu_ts_lbl
 
         day_pct = ((price_eur - prev_eur) / prev_eur * 100.0) if (prev_eur and prev_eur > 0) else 0.0
 
@@ -326,6 +433,7 @@ def _fetch_single_quote(ticker: str, prefer_eur_xetra: bool = True) -> dict | No
         return {
             "ticker": ticker,
             "quote_source": quote_source,
+            "quote_time": quote_time_lbl,
             "name": info.get("shortName") or info.get("longName") or known.get("name") or ticker,
             "long_name": info.get("longName") or info.get("shortName") or known.get("name") or ticker,
             "type": "ETF" if is_etf else "Aandeel",
@@ -367,8 +475,27 @@ def fetch_batch_quotes(tickers_tuple: tuple[str, ...], prefer_eur_xetra: bool = 
 
 
 # =====================================================================
-# 3. 4-LAAGS FUNDAMENTALS ENGINE (YAHOO -> US ADR -> JAARREKENING -> FINVIZ)
+# 3. 5-LAAGS FUNDAMENTALS ENGINE (OOK ALS YAHOO tk.info GEBLOKKEERD IS)
 # =====================================================================
+def _parse_finviz_money(val_str: str | None) -> float | None:
+    if not val_str or val_str.strip() in ("-", ""):
+        return None
+    s = val_str.strip().upper().replace(",", "")
+    mult = 1.0
+    if s.endswith("T"):
+        mult, s = 1e12, s[:-1]
+    elif s.endswith("B"):
+        mult, s = 1e9, s[:-1]
+    elif s.endswith("M"):
+        mult, s = 1e6, s[:-1]
+    elif s.endswith("K"):
+        mult, s = 1e3, s[:-1]
+    try:
+        return float(s) * mult
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_finviz_data(ticker: str) -> dict:
     clean_t = resolve_us_equivalent(ticker)
@@ -376,34 +503,46 @@ def fetch_finviz_data(ticker: str) -> dict:
         return {}
     out = {}
     try:
-        r = requests.get(FINVIZ_URL, params={"t": clean_t}, headers=HEADERS, timeout=6)
+        sess = requests.Session()
+        headers = {
+            **HEADERS,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://finviz.com/",
+        }
+        r = sess.get(FINVIZ_URL, params={"t": clean_t}, headers=headers, timeout=6)
         if r.status_code != 200:
             return out
 
-        def _parse(label: str):
-            pat = rf">{re.escape(label)}</td>\s*<td[^>]*>.*?<b>\s*([-+]?\d*\.?\d+)%?\s*</b>"
+        def _parse_raw(label: str) -> str | None:
+            pat = rf">{re.escape(label)}</td>\s*<td[^>]*>.*?<b>\s*([^<]+?)\s*</b>"
             m = re.search(pat, r.text, re.DOTALL | re.IGNORECASE)
-            if m and m.group(1) not in ("-", ""):
-                try:
-                    return float(m.group(1))
-                except Exception:
-                    return None
+            if m and m.group(1).strip() not in ("-", ""):
+                return m.group(1).strip()
             return None
 
-        out["pe"] = _parse("P/E")
-        out["forward_pe"] = _parse("Forward P/E")
-        out["peg"] = _parse("PEG")
-        out["p_fcf"] = _parse("P/FCF")
-        out["roe"] = _parse("ROE")
-        out["roic"] = _parse("ROI")
-        out["margin"] = _parse("Profit Margin")
-        out["de"] = _parse("Debt/Eq")
-        out["cr"] = _parse("Current Ratio")
-        out["div"] = _parse("Dividend %")
-        out["target"] = _parse("Target Price")
-        out["eps"] = _parse("EPS (ttm)")
-        out["eps_next_5y"] = _parse("EPS next 5Y")
-        out["beta"] = _parse("Beta")
+        def _parse_num(label: str) -> float | None:
+            raw = _parse_raw(label)
+            if not raw:
+                return None
+            m = re.search(r"[-+]?\d*\.?\d+", raw.replace(",", ""))
+            return float(m.group(0)) if m else None
+
+        out["market_cap_usd"] = _parse_finviz_money(_parse_raw("Market Cap"))
+        out["pe"] = _parse_num("P/E")
+        out["forward_pe"] = _parse_num("Forward P/E")
+        out["peg"] = _parse_num("PEG")
+        out["p_fcf"] = _parse_num("P/FCF")
+        out["roe"] = _parse_num("ROE")
+        out["roic"] = _parse_num("ROI")
+        out["margin"] = _parse_num("Profit Margin")
+        out["de"] = _parse_num("Debt/Eq")
+        out["cr"] = _parse_num("Current Ratio")
+        out["div"] = _parse_num("Dividend %")
+        out["target"] = _parse_num("Target Price")
+        out["eps"] = _parse_num("EPS (ttm)")
+        out["eps_next_5y"] = _parse_num("EPS next 5Y")
+        out["beta"] = _parse_num("Beta")
     except Exception:
         pass
     return out
@@ -431,23 +570,58 @@ def _cagr_from_stmt(vals_desc: list[float]) -> float | None:
     return None
 
 
+def _extract_forward_eps_from_estimates(tk_obj) -> float | None:
+    """Leest verwachte winst (0y / +1y) uit aparte yfinance earnings_estimate tabel."""
+    try:
+        ee = getattr(tk_obj, "earnings_estimate", None)
+        if ee is not None and not ee.empty:
+            avg_col = next((c for c in ee.columns if "avg" in str(c).lower()), None)
+            if avg_col:
+                for row_k in ("+1y", "0y"):
+                    if row_k in ee.index:
+                        val = ee.loc[row_k, avg_col]
+                        if pd.notna(val) and float(val) > 0:
+                            return float(val)
+    except Exception:
+        pass
+    return None
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_fundamentals(ticker: str) -> dict:
+    """
+    5-laags fundamentals- en Reverse-DCF-engine:
+    Yahoo info -> fast_info -> US ADR -> Jaarrekeningen (valuta-uitgelijnd) -> Finviz.
+    Werkt ook volledig wanneer Streamlit Cloud geen `tk.info` van Yahoo krijgt.
+    """
     tk = yf.Ticker(ticker)
     us_eq = resolve_us_equivalent(ticker)
+    us_tk = yf.Ticker(us_eq) if (us_eq and us_eq != ticker) else None
+
     info = {}
     try:
         info = tk.info or {}
     except Exception:
         info = {}
 
-    curr = info.get("currency") or infer_currency_from_ticker(ticker)
-    price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("regularMarketPreviousClose")
-    if not price:
+    fi_mcap = fi_shares = fi_price = fi_curr = None
+    try:
+        fi = tk.fast_info
+        fi_mcap = getattr(fi, "market_cap", None)
+        fi_shares = getattr(fi, "shares", None)
+        fi_price = getattr(fi, "last_price", None)
+        fi_curr = getattr(fi, "currency", None)
+    except Exception:
+        pass
+
+    curr = info.get("currency") or fi_curr or infer_currency_from_ticker(ticker)
+    price = info.get("currentPrice") or info.get("regularMarketPrice") or fi_price or info.get("regularMarketPreviousClose")
+    if not price or not info.get("fiftyTwoWeekHigh"):
         try:
             h = tk.history(period="1y")
             if h is not None and not h.empty:
-                price = float(h["Close"].iloc[-1])
+                if not price:
+                    price = float(h["Close"].dropna().iloc[-1])
                 info.setdefault("fiftyTwoWeekLow", float(h["Low"].min()))
                 info.setdefault("fiftyTwoWeekHigh", float(h["High"].max()))
         except Exception:
@@ -456,20 +630,21 @@ def fetch_fundamentals(ticker: str) -> dict:
     if curr in ("GBp", "GBX") and price:
         price = float(price) / 100.0
         curr = "GBP"
+    price = float(price) if price else 0.0
     info["currency"] = curr
-    info["currentPrice"] = float(price) if price else 0.0
+    info["currentPrice"] = price
 
-    us_tk = yf.Ticker(us_eq) if (us_eq and us_eq != ticker) else None
+    # US ADR info aanvulling
     if us_tk is not None:
         try:
             us_info = us_tk.info or {}
             us_p = us_info.get("currentPrice") or us_info.get("regularMarketPrice")
-            scale = (float(price) / float(us_p)) if (price and us_p and float(us_p) > 0) else get_currency_rate(us_info.get("currency", "USD"), curr)
+            scale = (price / float(us_p)) if (price > 0 and us_p and float(us_p) > 0) else get_currency_rate(us_info.get("currency", "USD"), curr)
             ratio_keys = (
                 "sector", "country", "trailingPE", "forwardPE", "pegRatio", "returnOnEquity",
                 "profitMargins", "debtToEquity", "currentRatio", "dividendYield", "beta",
-                "revenueGrowth", "earningsGrowth", "freeCashflow", "marketCap", "totalDebt",
-                "totalCash", "ebitda", "sharesOutstanding",
+                "revenueGrowth", "earningsGrowth", "freeCashflow", "totalDebt",
+                "totalCash", "ebitda", "sharesOutstanding", "financialCurrency",
             )
             for k in ratio_keys:
                 if info.get(k) is None and us_info.get(k) is not None:
@@ -480,13 +655,19 @@ def fetch_fundamentals(ticker: str) -> dict:
         except Exception:
             pass
 
-    stmt_src_tk = tk
+    known = KNOWN_TICKER_META.get(ticker, {}) or (KNOWN_TICKER_META.get(us_eq, {}) if us_eq else {})
+    is_etf = "ETF" in str(info.get("quoteType", "")).upper() or known.get("type") == "ETF"
+    sec, cnt = resolve_sector_country(ticker, info, is_etf=is_etf)
+    info["sector"], info["country"] = sec, cnt
+    if not info.get("longName") and known.get("name"):
+        info["longName"] = known["name"]
+
+    # Jaarrekeningen (blijven werken zelfs als tk.info leeg is)
     inc = bal = cf = None
     try:
         inc, bal, cf = tk.income_stmt, tk.balance_sheet, tk.cashflow
         if (inc is None or inc.empty) and us_tk is not None:
             inc, bal, cf = us_tk.income_stmt, us_tk.balance_sheet, us_tk.cashflow
-            stmt_src_tk = us_tk
     except Exception:
         pass
 
@@ -497,12 +678,15 @@ def fetch_fundamentals(ticker: str) -> dict:
     int_exp_list = _stmt_series(inc, ["Interest Expense", "Interest Expense Non Operating"])
     tax_list = _stmt_series(inc, ["Tax Provision"])
     pretax_list = _stmt_series(inc, ["Pretax Income"])
+    diluted_eps_list = _stmt_series(inc, ["Diluted EPS", "Basic EPS"])
+    diluted_sh_list = _stmt_series(inc, ["Diluted Average Shares", "Basic Average Shares"])
 
     equity_list = _stmt_series(bal, ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"])
     debt_list = _stmt_series(bal, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"])
     cash_list = _stmt_series(bal, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"])
     ca_list = _stmt_series(bal, ["Current Assets", "Total Current Assets"])
     cl_list = _stmt_series(bal, ["Current Liabilities", "Total Current Liabilities"])
+    bal_sh_list = _stmt_series(bal, ["Ordinary Shares Number", "Share Issued"])
 
     fcf_list = _stmt_series(cf, ["Free Cash Flow"])
     if not fcf_list:
@@ -513,6 +697,34 @@ def fetch_fundamentals(ticker: str) -> dict:
 
     fv = fetch_finviz_data(ticker)
 
+    # 5-laags Market Cap reconstructie (altijd in koersvaluta `curr`)
+    mcap = None
+    mcap_src = "N/A"
+    if info.get("marketCap") and float(info["marketCap"]) > 0:
+        mcap, mcap_src = float(info["marketCap"]), "Yahoo"
+    elif fi_mcap and float(fi_mcap) > 0:
+        mcap, mcap_src = float(fi_mcap), "Yahoo FastInfo"
+    elif price > 0:
+        sh_est = None
+        for cand_sh in (
+            fi_shares,
+            info.get("sharesOutstanding"),
+            bal_sh_list[0] if bal_sh_list else None,
+            diluted_sh_list[0] if diluted_sh_list else None,
+        ):
+            if cand_sh and float(cand_sh) > 1e5:
+                sh_est = float(cand_sh)
+                break
+        if sh_est:
+            mcap, mcap_src = price * sh_est, "Koers × Aandelen"
+    if mcap is None and fv.get("market_cap_usd"):
+        mcap = float(fv["market_cap_usd"]) * get_currency_rate("USD", curr)
+        mcap_src = "Finviz"
+
+    # Valuta-uitlijning: zet jaarrekening-bedragen (FCF, Net Income) om naar koersvaluta `curr`
+    fin_curr = _infer_statement_currency(ticker, info, fallback_curr=curr)
+    fin_to_curr = get_currency_rate(fin_curr, curr)
+
     rev_0 = rev_list[0] if rev_list else None
     net_0 = net_inc_list[0] if net_inc_list else None
     ebit_0 = ebit_list[0] if ebit_list else None
@@ -520,17 +732,20 @@ def fetch_fundamentals(ticker: str) -> dict:
     debt_0 = debt_list[0] if debt_list else info.get("totalDebt")
     cash_0 = cash_list[0] if cash_list else info.get("totalCash")
     eq_0 = equity_list[0] if equity_list else None
-    fcf_0 = fcf_list[0] if fcf_list else info.get("freeCashflow")
-    mcap = info.get("marketCap")
 
-    if stmt_src_tk is us_tk and us_tk is not None:
-        try:
-            us_mcap = (us_tk.info or {}).get("marketCap")
-            if us_mcap:
-                mcap = us_mcap
-        except Exception:
-            pass
+    # Slimme FCF-keuze: laatste jaar, of 3-jaars gemiddelde als laatste jaar afwijkend/negatief is
+    fcf_raw = fcf_list[0] if fcf_list else info.get("freeCashflow")
+    fcf_basis_note = "Laatste boekjaar"
+    if (fcf_raw is None or float(fcf_raw) <= 0) and len(fcf_list) >= 2:
+        avg_3y = float(np.mean(fcf_list[:3]))
+        if avg_3y > 0:
+            fcf_raw = avg_3y
+            fcf_basis_note = "3-jaars gemiddelde FCF (laatste jaar afwijkend)"
 
+    fcf_aligned = (float(fcf_raw) * fin_to_curr) if fcf_raw is not None else None
+    net_aligned = (float(net_0) * fin_to_curr) if net_0 is not None else None
+
+    # ROIC (uit jaarrekening of Finviz)
     roic_val, roic_src = None, "N/A"
     if ebit_0 is not None and eq_0 is not None:
         eff_tax = 0.21
@@ -543,16 +758,18 @@ def fetch_fundamentals(ticker: str) -> dict:
     if roic_val is None and fv.get("roic") is not None:
         roic_val, roic_src = round(float(fv["roic"]), 1), "Finviz"
 
+    # FCF Marge & FCF Yield
     fcf_margin_val, fcf_margin_src = None, "N/A"
-    if fcf_0 is not None and rev_0 and rev_0 > 0:
-        fcf_margin_val, fcf_margin_src = round((fcf_0 / rev_0) * 100.0, 1), "Jaarrekening"
+    if fcf_raw is not None and rev_0 and rev_0 > 0:
+        fcf_margin_val, fcf_margin_src = round((float(fcf_raw) / rev_0) * 100.0, 1), "Jaarrekening"
 
     fcf_yield_val, fcf_yield_src = None, "N/A"
-    if fcf_0 is not None and mcap and float(mcap) > 0:
-        fcf_yield_val, fcf_yield_src = round((float(fcf_0) / float(mcap)) * 100.0, 2), "Jaarrekening"
+    if fcf_aligned is not None and mcap and mcap > 0:
+        fcf_yield_val, fcf_yield_src = round((fcf_aligned / mcap) * 100.0, 2), f"Jaarrekening ({mcap_src})"
     elif fv.get("p_fcf") and float(fv["p_fcf"]) > 0:
         fcf_yield_val, fcf_yield_src = round(100.0 / float(fv["p_fcf"]), 2), "Finviz"
 
+    # Net Debt / EBITDA & Interest Coverage
     nd_ebitda_val, nd_ebitda_src = None, "N/A"
     if debt_0 is not None and cash_0 is not None and ebitda_0 and float(ebitda_0) > 0:
         nd_ebitda_val, nd_ebitda_src = round((float(debt_0) - float(cash_0)) / float(ebitda_0), 2), "Jaarrekening"
@@ -561,7 +778,24 @@ def fetch_fundamentals(ticker: str) -> dict:
     if ebit_0 is not None and int_exp_list and abs(int_exp_list[0]) > 0:
         int_cov_val, int_cov_src = round(ebit_0 / abs(int_exp_list[0]), 1), "Jaarrekening"
 
-    def _pick(yf_val, stmt_val, fv_val, pct=False, scale_de=False):
+    # Trailing P/E (Yahoo -> Market Cap / Net Income -> Koers / EPS -> Finviz)
+    pe_stmt = None
+    if mcap and net_aligned and net_aligned > 0:
+        pe_stmt = mcap / net_aligned
+    elif price > 0 and diluted_eps_list and diluted_eps_list[0] > 0:
+        pe_stmt = price / (diluted_eps_list[0] * fin_to_curr)
+
+    # Forward P/E (Yahoo info -> earnings_estimate tabel -> Finviz)
+    fpe_est = None
+    if price > 0 and not info.get("forwardPE"):
+        own_fwd_eps = _extract_forward_eps_from_estimates(tk)
+        us_fwd_eps = _extract_forward_eps_from_estimates(us_tk) if (own_fwd_eps is None and us_tk) else None
+        if own_fwd_eps and own_fwd_eps > 0:
+            fpe_est = price / (own_fwd_eps * fin_to_curr)
+        elif us_fwd_eps and us_fwd_eps > 0:
+            fpe_est = price / (us_fwd_eps * get_currency_rate("USD", curr))
+
+    def _pick(yf_val, stmt_val, fv_val, pct=False, scale_de=False, stmt_lbl="Jaarrekening"):
         if yf_val is not None:
             v = float(yf_val)
             if scale_de and v > 5.0:
@@ -569,14 +803,14 @@ def fetch_fundamentals(ticker: str) -> dict:
             if pct and abs(v) <= 1.0 and v != 0:
                 v *= 100.0
             return round(v, 2), "Yahoo"
-        if stmt_val is not None:
-            return round(float(stmt_val), 2), "Jaarrekening"
+        if stmt_val is not None and 0.0 < abs(float(stmt_val)) < 10000:
+            return round(float(stmt_val), 2), stmt_lbl
         if fv_val is not None:
             return round(float(fv_val), 2), "Finviz"
         return None, "N/A"
 
-    pe_v, pe_s = _pick(info.get("trailingPE"), None, fv.get("pe"))
-    fpe_v, fpe_s = _pick(info.get("forwardPE"), None, fv.get("forward_pe"))
+    pe_v, pe_s = _pick(info.get("trailingPE"), pe_stmt, fv.get("pe"))
+    fpe_v, fpe_s = _pick(info.get("forwardPE"), fpe_est, fv.get("forward_pe"), stmt_lbl="Analisten-raming")
     roe_stmt = (net_0 / eq_0 * 100.0) if (net_0 is not None and eq_0 and eq_0 > 0) else None
     roe_v, roe_s = _pick(info.get("returnOnEquity"), roe_stmt, fv.get("roe"), pct=True)
     margin_stmt = (net_0 / rev_0 * 100.0) if (net_0 is not None and rev_0 and rev_0 > 0) else None
@@ -586,10 +820,24 @@ def fetch_fundamentals(ticker: str) -> dict:
     cr_stmt = (ca_list[0] / cl_list[0]) if (ca_list and cl_list and cl_list[0] > 0) else None
     cr_v, cr_s = _pick(info.get("currentRatio"), cr_stmt, fv.get("cr"))
 
+    # Dividend Yield ook uit echte dividend-serie indien info geblokkeerd is
+    div_stmt = None
+    if price > 0 and info.get("dividendYield") is None and info.get("trailingAnnualDividendYield") is None:
+        try:
+            d_ser = tk.dividends
+            if d_ser is not None and not d_ser.empty:
+                if d_ser.index.tz is not None:
+                    d_ser = d_ser.copy()
+                    d_ser.index = d_ser.index.tz_localize(None)
+                last_12m = float(d_ser[d_ser.index > datetime.now() - timedelta(days=365)].sum())
+                if last_12m > 0:
+                    div_stmt = (last_12m / price) * 100.0
+        except Exception:
+            pass
     div_raw = info.get("trailingAnnualDividendYield") or info.get("dividendYield")
     if div_raw is not None and float(div_raw) > 0.35:
         div_raw = float(div_raw) / 100.0
-    div_v, div_s = _pick(div_raw, None, fv.get("div"), pct=True)
+    div_v, div_s = _pick(div_raw, div_stmt, fv.get("div"), pct=True, stmt_lbl="Dividendhistorie")
 
     rev_cagr = _cagr_from_stmt(rev_list)
     if rev_cagr is None and info.get("revenueGrowth") is not None:
@@ -601,14 +849,13 @@ def fetch_fundamentals(ticker: str) -> dict:
         fv_t = float(fv["target"])
         target_val = fv_t if curr == "USD" else fv_t * get_currency_rate("USD", curr)
 
-    is_etf = "ETF" in str(info.get("quoteType", "")).upper() or KNOWN_TICKER_META.get(ticker, {}).get("type") == "ETF"
-    sec, cnt = resolve_sector_country(ticker, info, is_etf=is_etf)
-    info["sector"], info["country"] = sec, cnt
-
     return {
         "info": info,
-        "market_cap": float(mcap) if mcap else None,
-        "fcf_latest": float(fcf_0) if fcf_0 is not None else None,
+        "market_cap": mcap,
+        "market_cap_src": mcap_src,
+        "fcf_latest": fcf_aligned,
+        "fcf_basis_note": fcf_basis_note,
+        "statement_currency": fin_curr,
         "rev_cagr_3y": rev_cagr,
         "fcf_cagr_3y": fcf_cagr,
         "target_val": float(target_val) if target_val else None,

@@ -88,7 +88,6 @@ def init_db() -> None:
                 );
                 """
             )
-            # Veilige kolom-upgrade voor bestaande databases
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
             if "tax_eur" not in cols:
                 conn.execute("ALTER TABLE transactions ADD COLUMN tax_eur REAL DEFAULT 0.0")
@@ -130,6 +129,36 @@ def save_settings(settings: dict) -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO kv_store (key, value_json) VALUES ('settings', ?)",
                 (json.dumps(settings, ensure_ascii=False),),
+            )
+            conn.commit()
+
+
+def load_tr_cash_summary() -> dict:
+    """Laadt opgeslagen Trade Republic spaarsaldo's (per 1 jan & huidig) en jaarlijkse spaarrente uit CSV."""
+    init_db()
+    with DB_LOCK:
+        with _get_conn() as conn:
+            row = conn.execute("SELECT value_json FROM kv_store WHERE key='tr_cash_summary'").fetchone()
+            if row:
+                try:
+                    return json.loads(row["value_json"])
+                except Exception:
+                    pass
+            return {
+                "jan1_balance_by_year": {},
+                "interest_by_year": {},
+                "current_cash_eur": 0.0,
+                "last_csv_date": None,
+            }
+
+
+def save_tr_cash_summary(summary: dict) -> None:
+    init_db()
+    with DB_LOCK:
+        with _get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_store (key, value_json) VALUES ('tr_cash_summary', ?)",
+                (json.dumps(summary, ensure_ascii=False),),
             )
             conn.commit()
 
@@ -318,7 +347,7 @@ def save_wishlist(items: list[dict]) -> None:
 
 
 # =====================================================================
-# TRADE REPUBLIC CSV PARSER (NETTO DIVIDENDBELASTING, GEEN MIGRATION-RUIS)
+# TRADE REPUBLIC CSV PARSER (AANDELEN + SPAARSALDO + SPAARRENTE)
 # =====================================================================
 def _to_float_eu(val) -> float:
     if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -341,12 +370,61 @@ def _to_float_eu(val) -> float:
         return 0.0
 
 
-def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
+def _extract_tr_cash_summary(df: pd.DataFrame, c_date: str, c_type: str, c_amount: str | None, c_fee: str | None, c_tax: str | None) -> dict:
+    """
+    Reconstrueert uit alle kasregels van de Trade Republic CSV (stortingen, kaarttransacties,
+    aankopen, verkopen, rente, dividend, saveback) exact:
+      - Het TR-spaarsaldo op 1 januari (peildatum 00:00 = eindsaldo 31-12 voorgaand jaar)
+      - De ontvangen TR-spaarrente (`INTEREST_PAYMENT`) per kalenderjaar
+      - Het actuele TR-spaarsaldo
+    """
+    if not c_amount:
+        return {}
+    work = df.copy()
+    work["_dt"] = pd.to_datetime(work[c_date].astype(str).str.slice(0, 10), errors="coerce")
+    work = work.dropna(subset=["_dt"])
+    if work.empty:
+        return {}
+
+    work["_type"] = work[c_type].astype(str).str.strip().str.upper()
+    work["_amt"] = work[c_amount].apply(_to_float_eu)
+    work["_fee"] = work[c_fee].apply(_to_float_eu) if c_fee else 0.0
+    work["_tax"] = work[c_tax].apply(_to_float_eu) if c_tax else 0.0
+    work["_fee_signed"] = work["_fee"].apply(lambda x: -abs(x) if x != 0 else 0.0)
+    work["_tax_signed"] = work["_tax"].apply(lambda x: -abs(x) if x != 0 else 0.0)
+    work["_cash_delta"] = work["_amt"] + work["_fee_signed"] + work["_tax_signed"]
+
+    min_y = int(work["_dt"].dt.year.min())
+    max_y = int(work["_dt"].dt.year.max())
+
+    jan1_bal: dict[str, float] = {}
+    interest_by_year: dict[str, float] = {}
+    for y in range(min_y, max_y + 2):
+        cutoff = pd.Timestamp(f"{y - 1}-12-31")
+        bal = float(work[work["_dt"] <= cutoff]["_cash_delta"].sum())
+        jan1_bal[str(y)] = round(max(0.0, bal), 2)
+
+    ip = work[work["_type"] == "INTEREST_PAYMENT"]
+    for y in range(min_y, max_y + 1):
+        interest_by_year[str(y)] = round(float(ip[ip["_dt"].dt.year == y]["_amt"].sum()), 2)
+
+    current_cash = round(max(0.0, float(work["_cash_delta"].sum())), 2)
+    last_dt = work["_dt"].max().strftime("%Y-%m-%d")
+    return {
+        "jan1_balance_by_year": jan1_bal,
+        "interest_by_year": interest_by_year,
+        "current_cash_eur": current_cash,
+        "last_csv_date": last_dt,
+    }
+
+
+def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str], dict]:
     """
     Leest Trade Republic CSV-exports exact in:
-      - Slaat netto-nul MIGRATION-rijen over (voorkomt ruis)
-      - Neemt `fee` en `tax` (bronbelasting op dividend) exact mee
-      - Sorteert op `datetime` zodat intra-day volgorde klopt
+      - Slaat netto-nul MIGRATION-rijen over
+      - Neemt `fee` en `tax` (bronbelasting op dividend) mee
+      - Extraheert automatisch TR-spaarsaldo (1 januari & huidig) + jaarlijkse spaarrente
+    Retourneert `(parsed_txs, unmapped_isins, tr_cash_summary)`.
     """
     df = pd.read_csv(uploaded_file)
     cols_lower = {c.lower().strip(): c for c in df.columns}
@@ -371,8 +449,9 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
     if not c_date or not c_type or not c_sym:
         raise ValueError("CSV mist verplichte kolommen (date, type, symbol/isin).")
 
+    cash_summary = _extract_tr_cash_summary(df, c_date, c_type, c_amount, c_fee, c_tax)
+
     isin_map = get_effective_isin_map()
-    # MIGRATION bewust weggelaten (is een netto-nul overboeking tussen bewaarrekeningen)
     valid_types = {"BUY", "SELL", "DIVIDEND", "SPLIT", "REVERSE_SPLIT"}
     parsed_txs = []
     unmapped = set()
@@ -439,7 +518,7 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
             "source": "tr_csv",
         })
 
-    return parsed_txs, sorted(unmapped)
+    return parsed_txs, sorted(unmapped), cash_summary
 
 
 def export_backup_json() -> str:
@@ -447,6 +526,7 @@ def export_backup_json() -> str:
         "schema_version": 2,
         "exported_at": datetime.now().isoformat(),
         "settings": load_settings(),
+        "tr_cash_summary": load_tr_cash_summary(),
         "custom_isin_map": load_custom_isin_map(),
         "transactions": [
             {k: v for k, v in t.items() if k not in ("id", "date")}
@@ -471,6 +551,12 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
             conn.execute("INSERT OR REPLACE INTO kv_store (key, value_json) VALUES ('settings', ?)", (json.dumps(merged),))
         else:
             save_settings(merged)
+
+    if isinstance(data.get("tr_cash_summary"), dict):
+        if conn is not None:
+            conn.execute("INSERT OR REPLACE INTO kv_store (key, value_json) VALUES ('tr_cash_summary', ?)", (json.dumps(data["tr_cash_summary"]),))
+        else:
+            save_tr_cash_summary(data["tr_cash_summary"])
 
     if isinstance(data.get("custom_isin_map"), dict):
         if conn is not None:

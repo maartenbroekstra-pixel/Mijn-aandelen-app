@@ -104,7 +104,6 @@ authenticator.login(location="main")
 
 
 def render_help_button(label: str, markdown_body: str) -> None:
-    """Compacte mobielvriendelijke uitlegknop in lekentaal."""
     with st.popover(f"❓ {label}"):
         st.markdown(markdown_body)
 
@@ -180,13 +179,13 @@ def render_dashboard() -> None:
     replace_csv = st.sidebar.checkbox(
         "Vervang oude transacties volledig",
         value=False,
-        help="Uit = slimme merge (voegt alleen nieuwe transacties toe en bewaart handmatige items).",
+        help="Aan bij een schone her-import; uit = slimme merge (voegt alleen nieuwe transacties toe).",
     )
     if up_csv and st.sidebar.button("📥 Verwerk CSV", type="primary", use_container_width=True):
         try:
             parsed_txs, unmapped = parse_tr_csv(up_csv)
             added, skipped = upsert_transactions(parsed_txs, replace_all=replace_csv)
-            st.sidebar.success(f"{added} nieuwe transacties verwerkt ({skipped} duplicaten overgeslagen).")
+            st.sidebar.success(f"{added} transacties verwerkt ({skipped} duplicaten overgeslagen).")
             if unmapped:
                 st.sidebar.warning(f"Onbekende ISIN's (koppel in Tab Posities): {', '.join(unmapped)}")
             time.sleep(0.5)
@@ -249,9 +248,6 @@ def render_dashboard() -> None:
                 "Status": "🟢 IN KOOPZONE" if lp <= tb else "🟠 BIJNA (<3%)",
             })
 
-    # =================================================================
-    # 5 VLAKKE HOOFDTABS
-    # =================================================================
     tabs = st.tabs([
         "🎯 Cockpit & DCA",
         "📋 Posities & TR-Check",
@@ -266,7 +262,7 @@ def render_dashboard() -> None:
     with tabs[0]:
         if acb["missing_price_tickers"]:
             st.error(
-                f"⚠️ **Waardeverschil met Trade Republic gedetecteerd:** Voor deze posities kon Yahoo geen koers ophalen (ze staan nu op € 0): "
+                f"⚠️ **Waardeverschil met Trade Republic gedetecteerd:** Voor deze posities kon Yahoo geen koers ophalen (staan op € 0): "
                 f"**{', '.join(acb['missing_price_tickers'])}**. Koppel ze in Tab *Posities & TR-Check → ISIN Koppeling*."
             )
 
@@ -274,18 +270,14 @@ def render_dashboard() -> None:
             st.info("👋 Upload links je **Trade Republic CSV** (of een **JSON-backup**) om direct je portefeuille, TR-reconciliatie en DCA-plan te zien.")
         else:
             render_help_button(
-                "Uitleg: waar kijk ik naar? (En waarom verschilt het % soms van TR?)",
+                "Uitleg: waar kijk ik naar? (En hoe verhoudt dit zich tot TR?)",
                 """
 **Zo lees je de 4 kaarten in gewone taal:**
-* **Belegd Vermogen (EUR):** De actuele waarde van al je openstaande aandelen en ETF's samen. *Netto Inleg* is het bedrag dat netto vanaf je bankrekening in je portefeuille zit (alle aankopen minus verkopen).
-* **Totaal Rendement (TR Max-stijl):** Alle winst die je ooit hebt gemaakt — dus je openstaande koerswinst **plús** je eerder verzilverde verkoopwinsten **plús** al je ontvangen dividenden. Het **cumulatieve %** sluit daarom het best aan op de **Max**-stand in de Trade Republic app.
-* **XIRR (% per jaar):** Je echte *gemiddelde rendement per jaar*. Handig omdat je wekelijks/maandelijks bijstort: geld dat 2 jaar geleden is ingelegd telt zwaarder mee dan geld van vorige week. Omdat je langer dan 1 jaar belegt, is dit jaargemiddelde logischerwijs lager dan het cumulatieve *Max*-percentage in TR.
-* **Ongerealiseerde Koerswinst (excl. div):** Alleen de winst op de stukken die je *nu nog in handen hebt* t.o.v. je gemiddelde aankoopprijs (Buy-in). Dit sluit aan op het percentage dat TR bij losse posities toont.
-* **Verwacht Dividend / Jaar:** Schatting van je dividend de komende 12 maanden. **Yield** = t.o.v. de koers van vandaag. **YoC (Yield on Cost)** = t.o.v. wat jij er ooit voor betaald hebt.
-
-**Blijft er toch ~1% waardeverschil met Trade Republic?**
-1. Trade Republic rekent live via Lang & Schwarz (Duitsland) in EUR, terwijl Yahoo Finance op US-aandelen soms 15 min achterloopt of een iets andere EUR/USD-koers pakt.
-2. Recente aankopen of Saveback die ná je laatste CSV-export zijn gedaan zitten nog niet in de app.
+* **Belegd Vermogen (EUR):** De actuele waarde van al je openstaande aandelen en ETF's samen. *Netto inleg* is alle aankopen minus verkopen.
+* **Totaal Rendement (TR Max-stijl):** Alle winst die je ooit gemaakt hebt — openstaande koerswinst **plús** gerealiseerde verkoopwinst **plús** netto ontvangen dividend. Het cumulatieve % sluit het dichtst aan op **Max** in Trade Republic.
+* **XIRR (% per jaar):** Je echte *jaargemiddelde* rendement rekening houdend met elke stortingsdatum. Omdat je langer dan 1 jaar belegt, is dit jaargemiddelde logischerwijs lager dan het cumulatieve Max-%.
+* **Ongerealiseerde Koerswinst:** Alleen het koersverschil op je *huidige* aandelen t.o.v. je Buy-in (excl. dividend), zoals TR bij losse posities toont.
+* **Verwacht Dividend / Jaar:** **Yield** = t.o.v. de koers vandaag. **YoC (Yield on Cost)** = t.o.v. je eigen aankoopbedrag.
                 """,
             )
 
@@ -299,26 +291,22 @@ def render_dashboard() -> None:
                 f"€ {total_val:,.2f}",
                 delta=f"Netto inleg: € {acb['total_net_invested_eur']:,.2f}" if cash_eur <= 0 else f"Incl. cash: € {total_val + cash_eur:,.0f}",
                 delta_color="off",
-                help="Actuele marktwaarde van al je openstaande posities omgerekend naar euro's.",
             )
             k2.metric(
                 "Totaal Rendement (TR Max-stijl)",
                 f"€ {acb['total_wealth_gain_eur']:+,.2f}",
                 delta=f"{acb['total_cum_return_pct']:+.2f}% cumulatief" + (f" | XIRR {xirr_pct:+.1f}%/jr" if xirr_pct is not None else ""),
-                help="Alle winst samen: openstaande koerswinst + gerealiseerde verkoopwinst + ontvangen dividend, gedeeld door je netto eigen inleg.",
             )
             k3.metric(
                 "Ongerealiseerde Koerswinst",
                 f"€ {acb['total_unrealized_eur']:+,.2f}",
                 delta=f"{tr_unr_pct:+.2f}% op Buy-in (excl. div)",
-                help="Alleen het koersverschil op je huidige openstaande aandelen t.o.v. je gemiddelde aankoopprijs (Buy-in).",
             )
             k4.metric(
                 "Verwacht Dividend / Jaar",
                 f"€ {acb['total_expected_div_eur']:,.2f}",
                 delta=f"Yield {yield_pct:.2f}% | YoC {yoc_pct:.2f}%",
                 delta_color="off",
-                help="Verwacht jaarlijks dividend op basis van uitkeringen in de afgelopen 12 maanden.",
             )
 
             st.divider()
@@ -328,10 +316,10 @@ def render_dashboard() -> None:
                 render_help_button(
                     "Hoe werkt de DCA-Assistent?",
                     """
-Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je automatisch aan je eigen spelregels (in te stellen in het zijmenu):
-* **Core ETF-doel (bijv. 25%):** Is je All-World ETF onder je doel gezakt, dan adviseert de app om eerst een deel van je inleg in de ETF te stoppen.
-* **Max Cap (bijv. 10%):** Groeit een los aandeel boven je limiet, dan krijg je een waarschuwing zodat je daar even niet bijstort (of een stukje winst kunt afromen).
-* **Kandidaten rechts:** Posities met de laagste weging die nog volop ruimte hebben tot je cap, plus wishlist-aandelen die in je koopzone staan.
+Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je automatisch aan je eigen spelregels (in het zijmenu):
+* **Core ETF-doel (bijv. 25%):** Zakt je All-World ETF onder je doel, dan adviseert de app om eerst een deel naar je ETF te sturen.
+* **Max Cap (bijv. 10%):** Groeit een los aandeel boven je limiet, dan krijg je een seintje om daar even niet bij te storten.
+* **Kandidaten rechts:** Onderwogen posities met ruimte tot je cap, plus wishlist-aandelen in je koopzone.
                     """,
                 )
                 deposit_now = st.number_input("Te beleggen bedrag deze week/maand (€)", 0.0, 50000.0, float(settings["weekly_dca_eur"]), 25.0)
@@ -365,8 +353,7 @@ Vul het bedrag in dat je deze week of maand wilt beleggen. De assistent houdt je
             render_help_button(
                 "Wat betekent Look-Through?",
                 """
-Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. Normale apps zetten je ETF op één hoop ("Wereldwijd"), waardoor je werkelijke risico verborgen blijft.
-**Look-Through** kijkt *door* je ETF heen en telt de onderliggende VS-, Tech- en Dollar-weging op bij je losse aandelen. Zo zie je hoe sterk je écht afhankelijk bent van bijvoorbeeld de VS of de dollar.
+Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. **Look-Through** kijkt *door* je ETF heen en telt die onderliggende VS-, Tech- en Dollar-weging op bij je losse aandelen, zodat je je werkelijke spreiding ziet.
                 """,
             )
             regions, sectors, currencies = compute_lookthrough_allocations(positions)
@@ -431,29 +418,28 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
         render_help_button(
             "Uitleg kolommen & verschilcheck met Trade Republic",
             """
-* **Buy-in (€):** Je gemiddelde aankoopprijs per stuk (Average Cost Basis) — precies hoe Trade Republic hem berekent.
-* **Open Inleg (€):** `Aantal × Buy-in`. Wat je huidige stukken je gemiddeld hebben gekost.
-* **TR Koerswinst (€) & %:** `Waarde − Open Inleg`. Dit is het getal dat Trade Republic bij elke losse positie laat zien.
-* **Gerealiseerd (€):** Winst of verlies op aandelen die je eerder al (deels) verkocht hebt.
-* **Ontv. Div (€):** Al het dividend dat je op dit aandeel ontvangen hebt.
-* **Thesis Journal:** Schrijf op een rustig moment op *waarom* je een aandeel bezit en wanneer je verkoopt. Dat voorkomt emotionele beslissingen als een koers plots 15% zakt.
+* **Buy-in (€):** Je gemiddelde aankoopprijs per stuk (Average Cost Basis) — identiek aan Trade Republic.
+* **Open Inleg (€):** `Aantal × Buy-in`.
+* **TR Koerswinst (€) & %:** `Waarde − Open Inleg` (ongerealiseerde winst zoals op positie-niveau in TR).
+* **Gerealiseerd (€):** Winst/verlies op eerder verkochte stukken.
+* **Ontv. Div (€):** Netto ontvangen dividend (na ingehouden bronbelasting).
             """,
         )
 
         if positions:
+            unr_pct_t2 = (acb["total_unrealized_eur"] / acb["total_open_cost_eur"] * 100.0) if acb["total_open_cost_eur"] else 0.0
             r1, r2, r3, r4 = st.columns(4)
             r1.metric("TR Openstaande Inleg", f"€ {acb['total_open_cost_eur']:,.2f}", f"Netto bank-inleg: € {acb['total_net_invested_eur']:,.2f}", delta_color="off")
-            r2.metric("TR Ongerealiseerde Winst", f"€ {acb['total_unrealized_eur']:+,.2f}", f"{(acb['total_unrealized_eur']/acb['total_open_cost_eur']*100 if acb['total_open_cost_eur'] else 0):+.2f}% op Buy-in")
-            r3.metric("Gerealiseerde Winst", f"€ {acb['total_realized_eur']:+,.2f}", f"Waarvan gesloten: € {acb['closed_realized_eur']:+,.0f}", delta_color="off")
-            r4.metric("Totaal Ontvangen Dividend", f"€ {acb['total_dividends_eur']:,.2f}", f"Totaal Max %: {acb['total_cum_return_pct']:+.2f}%", delta_color="off")
+            r2.metric("TR Ongerealiseerde Winst", f"€ {acb['total_unrealized_eur']:+,.2f}", f"{unr_pct_t2:+.2f}% op Buy-in")
+            r3.metric("Gerealiseerde Winst", f"€ {acb['total_realized_eur']:+,.2f}", f"Gesloten posities: € {acb['closed_realized_eur']:+,.0f}", delta_color="off")
+            r4.metric("Netto Ontvangen Dividend", f"€ {acb['total_dividends_eur']:,.2f}", f"Bruto: € {acb['total_dividends_gross_eur']:,.2f}", delta_color="off")
 
             with st.expander("🔍 TR-Verschilcheck: vergelijk direct met je Trade Republic app"):
                 tr_app_val = st.number_input("Vul huidige Brokerage-waarde uit je TR-app in (€)", 0.0, 5_000_000.0, round(total_val, 2), 100.0)
                 diff_tr = tr_app_val - total_val
                 st.write(
                     f"**Verschil (TR minus deze app):** `€ {diff_tr:+,.2f}` ({(diff_tr / tr_app_val * 100 if tr_app_val > 0 else 0):+.2f}%).  \n"
-                    f"Als dit verschil groter is dan ~0,5%, check dan in de tabel hieronder of er een positie op **Koers € 0,00** staat, "
-                    f"of upload een verse Trade Republic CSV voor recente aankopen/Saveback."
+                    f"Kijk in de tabel hieronder of er een positie op **Koers € 0,00** staat (of controleer specifieke tickers zoals `SSUN.F` / US-noteringen vs. Lang & Schwarz)."
                 )
 
             df_pos = pd.DataFrame(positions)
@@ -537,7 +523,7 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
 
         with st.expander(f"📜 Transactie-grootboek ({len(transactions)} transacties)"):
             if transactions:
-                df_tx = pd.DataFrame(transactions)[["id", "tx_date", "ticker", "isin", "tx_type", "shares", "amount_eur", "fee_eur", "source"]].sort_values("tx_date", ascending=False)
+                df_tx = pd.DataFrame(transactions)[["id", "tx_date", "ticker", "isin", "tx_type", "shares", "amount_eur", "fee_eur", "tax_eur", "source"]].sort_values("tx_date", ascending=False)
                 st.dataframe(df_tx, use_container_width=True, hide_index=True)
                 del_id = st.number_input("Verwijder transactie op ID", min_value=0, step=1, value=0)
                 if del_id > 0 and st.button("🗑️ Verwijder ID"):
@@ -553,19 +539,13 @@ Een All-World ETF bestaat voor ~62% uit Amerikaanse bedrijven en ~25% uit Tech. 
             "Uitleg: Quality Score, Reverse-DCF & alle ratio's in lekentaal",
             """
 **1. De 4-Pijler Quality Score (0–10)**
-* **Winstgevendheid & Moat:** Hoe goed een bedrijf geld verdient met elke geïnvesteerde euro (**ROIC** > 15% = top) en hoeveel echte cash er overblijft (**FCF-marge**).
-* **Balans & Veiligheid:** **Net Debt / EBITDA** laat zien in hoeveel jaar het bedrijf zijn schuld kan aflossen (onder 1,5× is ijzersterk; negatief betekent meer cash dan schuld). **Interest Coverage** toont hoe vaak de rente uit de winst betaald kan worden.
-* **Groei:** Gemiddelde jaarlijkse groei van omzet en vrije kasstroom (FCF) over de laatste 3 jaar.
-* **Waardering:** **FCF Yield** is de vrije kasstroom gedeeld door de beurswaarde (vergelijk het met een "spaarrente" van het bedrijf — boven 4% is vaak aantrekkelijk). **Forward P/E** is hoeveel keer de verwachte jaarwinst je betaalt.
+* **Winstgevendheid & Moat:** **ROIC** (>15% = sterk concurrentievoordeel) en **FCF-marge** (hoeveel echte vrije cash overblijft van elke euro omzet).
+* **Balans & Veiligheid:** **Net Debt / EBITDA** (in hoeveel jaar de schuld kan worden afgelost; onder 1,5× is ijzersterk; negatief = meer cash dan schuld).
+* **Groei:** Gemiddelde jaarlijkse groei van omzet en vrije kasstroom (3 jaar).
+* **Waardering:** **FCF Yield** (vrije kasstroom / beurswaarde; hoger = goedkoper) en **Forward P/E**.
 
 **2. Wat is een Reverse-DCF?**
-In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet de vrije kasstroom de komende 10 jaar groeien om de huidige beurskoers waar te maken (bijv. om 10% rendement per jaar te halen)?*
-* Prijs de markt **6% groei** in, terwijl het bedrijf al jaren **14% groeit**? Dan is het aandeel waarschijnlijk aantrekkelijk geprijsd.
-* Prijs de markt **25% groei** in? Dan is het aandeel geprijsd voor perfectie en is er weinig foutmarge.
-
-**3. Grafiek (SMA 50/200 & RSI)**
-* **SMA 50 / SMA 200:** Gemiddelde koers van de laatste 50 en 200 beursdagen (geeft de trend aan).
-* **RSI (14):** Boven **70** = koers is heel snel gestegen (mogelijk even oververhit). Onder **30** = koers is hard gedaald (mogelijke dip/koopkans).
+Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar moet groeien* om de huidige beurskoers te rechtvaardigen. Prijs de markt minder groei in dan het bedrijf historisch laat zien, dan is er een veiligheidsmarge.
             """,
         )
 
@@ -671,24 +651,24 @@ In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet
                     with st.expander("📊 Sensitivity Matrix (Vereist Rendement vs. Exit Multiple)"):
                         st.dataframe(sens_df, use_container_width=True, hide_index=True)
             else:
-                st.info("Reverse-DCF niet mogelijk: positieve Free Cash Flow of Market Cap ontbreekt (bijv. bij ETF's, banken of verlieslatende bedrijven).")
+                st.info("Reverse-DCF niet mogelijk: positieve Free Cash Flow of Market Cap ontbreekt.")
 
             st.divider()
             st.markdown("#### 📊 Fundamentele Kerncijfers (incl. Bronvermelding)")
             m = fund["metrics"]
             specs = [
-                ("ROIC", "roic", "{:.1f}%", "Rendement op geïnvesteerd kapitaal. Boven 15% duidt op een sterk concurrentievoordeel."),
-                ("FCF Marge", "fcf_margin", "{:.1f}%", "Percentage van de omzet dat overblijft als vrije cash. Boven 15% is erg sterk."),
-                ("FCF Yield", "fcf_yield", "{:.2f}%", "Vrije kasstroom gedeeld door beurswaarde. Hoger = goedkoper gewaardeerd."),
-                ("Net Debt / EBITDA", "net_debt_ebitda", "{:.2f}x", "Aantal jaar winst nodig om netto schuld af te lossen. Onder 1,5x is gezond; negatief = netto cash."),
-                ("Interest Coverage", "interest_coverage", "{:.1f}x", "Hoe vaak de rente uit de operationele winst betaald kan worden. Boven 6x is veilig."),
-                ("Forward P/E", "forward_pe", "{:.1f}x", "Koers gedeeld door de verwachte winst van komend jaar."),
-                ("Trailing P/E", "pe", "{:.1f}x", "Koers gedeeld door de behaalde winst van de afgelopen 12 maanden."),
-                ("ROE", "roe", "{:.1f}%", "Rendement op eigen vermogen. Boven 15% is sterk."),
-                ("Netto Winstmarge", "margin", "{:.1f}%", "Hoeveel cent nettowinst er overblijft van elke euro omzet."),
-                ("Debt / Equity", "de", "{:.2f}", "Verhouding schuld t.o.v. eigen vermogen."),
-                ("Current Ratio", "cr", "{:.2f}", "Korte-termijn bezittingen gedeeld door korte-termijn schulden. Boven 1,5 is ruim."),
-                ("Dividend Yield", "div", "{:.2f}%", "Jaarlijks dividend gedeeld door de huidige koers."),
+                ("ROIC", "roic", "{:.1f}%", "Rendement op geïnvesteerd kapitaal (>15% = top)."),
+                ("FCF Marge", "fcf_margin", "{:.1f}%", "Deel van de omzet dat vrije cash wordt."),
+                ("FCF Yield", "fcf_yield", "{:.2f}%", "Vrije kasstroom / beurswaarde. Hoger = goedkoper."),
+                ("Net Debt / EBITDA", "net_debt_ebitda", "{:.2f}x", "Jaren winst nodig om netto schuld af te lossen (<1,5x = sterk)."),
+                ("Interest Coverage", "interest_coverage", "{:.1f}x", "Hoe vaak rente uit winst betaald kan worden."),
+                ("Forward P/E", "forward_pe", "{:.1f}x", "Koers / verwachte winst komend jaar."),
+                ("Trailing P/E", "pe", "{:.1f}x", "Koers / behaalde winst afgelopen 12 maanden."),
+                ("ROE", "roe", "{:.1f}%", "Rendement op eigen vermogen."),
+                ("Netto Winstmarge", "margin", "{:.1f}%", "Nettowinst per euro omzet."),
+                ("Debt / Equity", "de", "{:.2f}", "Schuld t.o.v. eigen vermogen."),
+                ("Current Ratio", "cr", "{:.2f}", "Korte-termijn liquiditeit (>1,5 = ruim)."),
+                ("Dividend Yield", "div", "{:.2f}%", "Jaarlijks dividend / koers."),
             ]
             cols_m = st.columns(4)
             for i, (lbl, k, fmt, hlp) in enumerate(specs):
@@ -732,20 +712,20 @@ In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet
                     st.metric("Analisten Consensus Doel", f"{sym}{fund['target_val']:,.2f}", f"{up_pct:+.1f}% vs koers")
 
     # -----------------------------------------------------------------
-    # TAB 4: RISICO, ZUIVERE BENCHMARK & WISHLIST
+    # TAB 4: RISICO, ZUIVERE BENCHMARK (SPLIT-FIX + XIRR) & WISHLIST
     # -----------------------------------------------------------------
     with tabs[3]:
         st.subheader("⚡ Zuivere Benchmark & Risicoprofiel")
         render_help_button(
-            "Uitleg: TWR, Alpha, Drawdown, Sharpe, Beta & Correlatie",
+            "Uitleg: XIRR vs. TWR, Dip-Timing & Risicocijfers",
             """
-* **TWR (Time-Weighted Return):** Je pure beleggingsprestatie, gecorrigeerd voor wanneer je stort of verkoopt. Hierdoor kun je jezelf 100% eerlijk vergelijken met de wereldmarkt (VWCE) of S&P 500.
-* **Alpha:** Het verschil tussen jouw TWR en de benchmark. Positief = jouw aandelenselectie verslaat de ETF.
-* **DCA-grafiek:** Laat zien wat exact dezelfde euro's op exact dezelfde dagen in bijv. VWCE waard zouden zijn geweest (inclusief historische wisselkoersen én eerder verkochte aandelen).
-* **Max Drawdown:** De grootste tussentijdse daling vanaf een piek tot het diepste dal. Goed om te weten hoeveel schommeling je maag aankan.
-* **Sharpe & Sortino Ratio:** Hoeveel rendement je krijgt per eenheid risico. Boven **1,0** is goed; boven **1,5** is uitstekend. Sortino kijkt alleen naar *neerwaartse* schommelingen.
-* **Gewogen Beta:** Hoe beweeglijk je portefeuille is t.o.v. de markt (1,00 = gelijk aan de markt; 1,20 = beweegt 20% heftiger omhoog én omlaag).
-* **Correlatie-clusters (> 0,72):** Twee aandelen die bijna altijd tegelijk stijgen en dalen. Heb je er veel van, dan ben je minder gespreid dan je denkt.
+* **Jouw XIRR vs. Benchmark XIRR (meest eerlijk bij DCA):** Rekent jouw echte jaarrendement uit en zet dat direct naast wat **exact dezelfde euro's op exact dezelfde dagen** in de gekozen ETF (bijv. WEBN of VWCE) per jaar hadden opgeleverd.
+* **Waarom kan een DCA-benchmark hoger zijn dan je eigen WEBN-positie?** Als je tijdens een beursdip (zoals voorjaar 2025) extra veel geld in losse aandelen stortte maar minder in je ETF, dan geeft de benchmark-simulatie die goede dip-timing óók aan de ETF cadeau.
+* **TWR (Time-Weighted Return):** Zuiver selectierendement los van stortingsbedragen (nu split-gecorrigeerd en met Modified Dietz).
+* **Max Drawdown:** Grootste tussentijdse daling van piek tot dal.
+* **Sharpe / Sortino:** Rendement per eenheid risico (>1,0 goed; >1,5 top).
+* **Beta:** Beweeglijkheid t.o.v. de markt (1,00 = marktconform).
+* **Correlatie-clusters (> 0,72):** Aandelen die sterk gelijk opgaan (let op schijnspreiding).
             """,
         )
 
@@ -754,7 +734,7 @@ In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet
             bm_scope_lbl = bc1.radio("Scope:", ["Volledige Portefeuille (incl. ETF's)", "Alleen Losse Aandelen (Stock Picking)"], horizontal=True)
             bm_choice = bc2.selectbox(
                 "Benchmark:",
-                [("VWCE.DE", "Vanguard FTSE All-World (VWCE)"), ("WEBN.DE", "Amundi Prime All-World (WEBN)"), ("^GSPC", "S&P 500 (in hist. EUR)")],
+                [("WEBN.DE", "Amundi Prime All-World (WEBN)"), ("VWCE.DE", "Vanguard FTSE All-World (VWCE)"), ("^GSPC", "S&P 500 (in hist. EUR)")],
                 format_func=lambda x: x[1],
             )
             scope_code = "STOCKS_ONLY" if "Losse Aandelen" in bm_scope_lbl else "ALL"
@@ -772,20 +752,55 @@ In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet
 
             if bm_res:
                 rk1, rk2, rk3, rk4, rk5 = st.columns(5)
-                rk1.metric("Jouw TWR (Selectie)", f"{bm_res['twr_total_pct']:+.1f}%", f"Alpha vs BM: {bm_res['twr_alpha_pct']:+.1f}%")
-                rk2.metric(f"DCA in {bm_choice[0]}", f"€ {bm_res['bm_final_eur']:,.0f}", f"Jouw waarde: € {bm_res['port_final_eur']:,.0f}", delta_color="off")
-                rk3.metric("Max Drawdown", f"{bm_res['max_drawdown_pct']:.1f}%", f"Volatiliteit: {bm_res['volatility_pct']:.1f}%/jr", delta_color="off")
-                rk4.metric("Sharpe Ratio", f"{bm_res['sharpe']:.2f}", f"Sortino: {bm_res['sortino']:.2f}", delta_color="off")
 
+                # 1. XIRR vs Benchmark XIRR (delta begint direct met +/- voor juiste groen/rood pijl!)
+                p_x = bm_res["port_xirr_pct"]
+                b_x = bm_res["bm_xirr_pct"]
+                x_a = bm_res["xirr_alpha_pct"]
+                rk1.metric(
+                    "Jouw XIRR vs. DCA-BM",
+                    f"{p_x:+.2f}% / jr" if p_x is not None else "N/A",
+                    delta=f"{x_a:+.2f}% vs {bm_choice[0]} ({b_x:+.1f}%)" if (x_a is not None and b_x is not None) else None,
+                )
+
+                # 2. Euro-verschil (delta begint direct met +/-)
+                diff_e = bm_res["diff_eur"]
+                rk2.metric(
+                    f"Jouw Waarde vs. {bm_choice[0]}",
+                    f"€ {bm_res['port_final_eur']:,.0f}",
+                    delta=f"{diff_e:+,.0f} € (BM: € {bm_res['bm_final_eur']:,.0f})",
+                )
+
+                # 3. Split-gecorrigeerde TWR (delta begint direct met +/-)
+                rk3.metric(
+                    "Jouw TWR (Split-Fix)",
+                    f"{bm_res['twr_total_pct']:+.1f}%",
+                    delta=f"{bm_res['twr_alpha_pct']:+.1f}% alpha vs BM ({bm_res['bm_twr_pct']:+.1f}%)",
+                )
+
+                # 4. Max Drawdown & Volatiliteit
+                rk4.metric(
+                    "Max Drawdown",
+                    f"{bm_res['max_drawdown_pct']:.1f}%",
+                    delta=f"Volatiliteit: {bm_res['volatility_pct']:.1f}%/jr",
+                    delta_color="off",
+                )
+
+                # 5. Sharpe & Beta
                 scoped_p = [p for p in positions if (p["Type"] == "Aandeel" if scope_code == "STOCKS_ONLY" else True) and p.get("Beta") is not None]
                 w_beta = (sum(p["Beta"] * p["Waarde (€)"] for p in scoped_p) / sum(p["Waarde (€)"] for p in scoped_p)) if scoped_p else 1.0
-                rk5.metric("Gewogen Beta", f"{w_beta:.2f}", "Markt = 1.00", delta_color="off")
+                rk5.metric(
+                    "Sharpe / Beta",
+                    f"{bm_res['sharpe']:.2f} / {w_beta:.2f}",
+                    delta=f"Sortino: {bm_res['sortino']:.2f}",
+                    delta_color="off",
+                )
 
                 df_c = bm_res["df"]
                 fig_bm = go.Figure()
                 fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Netto Inleg (€)"], name="Netto Inleg (€)", line=dict(color=MATTE_COLORS["grey"], width=1.8, dash="dot")))
                 fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["DCA Benchmark (€)"], name=f"DCA in {bm_choice[1]}", line=dict(color=MATTE_COLORS["orange"], width=2.4)))
-                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Jouw Portefeuille (€)"], name="Jouw Portefeuille (incl. Div)", line=dict(color=MATTE_COLORS["green"], width=2.8)))
+                fig_bm.add_trace(go.Scatter(x=df_c["Datum"], y=df_c["Jouw Portefeuille (€)"], name="Jouw Portefeuille (incl. Netto Div)", line=dict(color=MATTE_COLORS["green"], width=2.8)))
                 fig_bm.update_layout(height=340, margin=dict(t=25, b=10, l=10, r=10), yaxis_title="Waarde (€)", hovermode="x unified", plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", legend=dict(orientation="h", y=1.06))
                 fig_bm.update_xaxes(fixedrange=True)
                 fig_bm.update_yaxes(fixedrange=True, gridcolor="rgba(128,128,128,0.15)")
@@ -859,11 +874,11 @@ In plaats van gokken wat een aandeel waard is, draaien we het om: *hoe hard moet
             "Uitleg: Box 3 Tegenbewijs & het nieuwe stelsel vanaf 2029",
             """
 **1. Forfaitair vs. Tegenbewijs (2025 / 2026)**
-* **Forfaitair:** De Belastingdienst rekent met een fictief rendement (~6% op beleggingen), maar je krijgt eerst je **heffingsvrij vermogen** (~€ 59.357 p.p., dubbel met fiscaal partner).
-* **Tegenbewijs (Werkelijk Rendement):** Was je echte beursjaar slechter dan dat fictieve rendement? Dan mag je belasting betalen over je echte winst: `(Eindwaarde − Beginwaarde − Netto stortingen) + Dividend + Rente`. **Let op:** bij tegenbewijs geldt géén heffingsvrij vermogen — je betaalt 36% vanaf de eerste euro winst. Je kiest altijd het goedkoopste van de twee.
+* **Forfaitair:** Fictief rendement (~6% op beleggingen), mét heffingsvrij vermogen (~€ 59.357 p.p., dubbel met fiscaal partner).
+* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Dividend + Rente`. **Let op:** bij tegenbewijs geldt géén heffingsvrij vermogen (36% vanaf de eerste euro winst). Je kiest altijd de laagste van de twee.
 
 **2. FIRE Simulator met 2029+ Tax-Drag**
-Vanaf 2029 wil Nederland over op **vermogensaanwasbelasting**: elk jaar 36% belasting over je ongerealiseerde koerswinst + dividend (boven een kleine vrijstelling van ~€ 1.800 p.p.). De grafiek laat zien hoeveel euro eindvermogen die jaarlijkse belasting (tax-drag) je kost t.o.v. bruto groei, en wat je op leeftijd 55–60 maandelijks kunt opnemen volgens de 4%-regel.
+Vanaf 2029 geldt naar verwachting **vermogensaanwasbelasting**: elk jaar 36% belasting over je werkelijke jaarwinst boven het heffingsvrije resultaat (~€ 1.800 p.p.).
             """,
         )
 
@@ -892,7 +907,7 @@ Vanaf 2029 wil Nederland over op **vermogensaanwasbelasting**: elk jaar 36% bela
         m1.metric("Forfaitaire Belasting", f"€ {b3['tax_forfaitair']:,.2f}", f"Grondslag: € {b3['grondslag']:,.0f}", delta_color="off")
         m2.metric("Werkelijk Rendement", f"€ {b3['werkelijk_rendement']:+,.2f}", f"Koerswinst: € {b3['koerswinst_beleggingen']:+,.0f}", delta_color="off")
         m3.metric("Tegenbewijs Belasting (36%)", f"€ {b3['tax_werkelijk']:,.2f}", "Geen heffingsvrij vermogen", delta_color="off")
-        m4.metric("Laagste Belasting", f"€ {b3['optimal_tax']:,.2f}", f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})")
+        m4.metric("Laagste Belasting", f"€ {b3['optimal_tax']:,.2f}", f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})", delta_color="off")
 
         st.divider()
         st.subheader("🚀 FIRE & Vervroegd Pensioen Simulator (incl. Box 3 2029+ Tax-Drag)")

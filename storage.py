@@ -62,6 +62,7 @@ def init_db() -> None:
                     price_eur REAL DEFAULT 0.0,
                     amount_eur REAL DEFAULT 0.0,
                     fee_eur REAL DEFAULT 0.0,
+                    tax_eur REAL DEFAULT 0.0,
                     source TEXT DEFAULT 'csv'
                 );
 
@@ -87,6 +88,11 @@ def init_db() -> None:
                 );
                 """
             )
+            # Veilige kolom-upgrade voor bestaande databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+            if "tax_eur" not in cols:
+                conn.execute("ALTER TABLE transactions ADD COLUMN tax_eur REAL DEFAULT 0.0")
+                conn.commit()
             _migrate_legacy_json_if_needed(conn)
 
 
@@ -162,13 +168,12 @@ def load_transactions() -> list[dict]:
     init_db()
     with DB_LOCK:
         with _get_conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM transactions ORDER BY tx_date ASC, id ASC"
-            ).fetchall()
+            rows = conn.execute("SELECT * FROM transactions ORDER BY tx_date ASC, id ASC").fetchall()
             out = []
             for r in rows:
                 d = dict(r)
                 d["date"] = parse_date_safe(d["tx_date"]) or date.today()
+                d["tax_eur"] = float(d.get("tax_eur") or 0.0)
                 out.append(d)
             return out
 
@@ -185,8 +190,8 @@ def upsert_transactions(tx_list: list[dict], replace_all: bool = False) -> tuple
                     cur = conn.execute(
                         """
                         INSERT OR IGNORE INTO transactions
-                        (tx_hash, tx_date, isin, ticker, tx_type, asset_class, shares, price_eur, amount_eur, fee_eur, source)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (tx_hash, tx_date, isin, ticker, tx_type, asset_class, shares, price_eur, amount_eur, fee_eur, tax_eur, source)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             tx["tx_hash"],
@@ -199,6 +204,7 @@ def upsert_transactions(tx_list: list[dict], replace_all: bool = False) -> tuple
                             float(tx.get("price_eur", 0.0)),
                             float(tx.get("amount_eur", 0.0)),
                             float(tx.get("fee_eur", 0.0)),
+                            float(tx.get("tax_eur", 0.0)),
                             tx.get("source", "csv"),
                         ),
                     )
@@ -221,6 +227,7 @@ def add_manual_transaction(
     asset_class: str = "STOCK",
     isin: str = "",
     fee_eur: float = 0.0,
+    tax_eur: float = 0.0,
 ) -> None:
     dt_str = tx_date.strftime("%Y-%m-%d")
     price_eur = (amount_eur / abs(shares)) if abs(shares) > 1e-9 else 0.0
@@ -237,6 +244,7 @@ def add_manual_transaction(
         "price_eur": round(price_eur, 6),
         "amount_eur": float(amount_eur),
         "fee_eur": float(fee_eur),
+        "tax_eur": float(tax_eur),
         "source": "manual",
     }])
 
@@ -250,7 +258,6 @@ def delete_transaction(tx_id: int) -> None:
 
 
 def remap_ticker_in_transactions(old_identifier: str, new_ticker: str) -> int:
-    """Herlabelt een onbekende ISIN of oude ticker naar een nieuwe Yahoo-ticker."""
     init_db()
     old_up = old_identifier.strip().upper()
     new_up = new_ticker.strip().upper()
@@ -311,7 +318,7 @@ def save_wishlist(items: list[dict]) -> None:
 
 
 # =====================================================================
-# TRADE REPUBLIC CSV PARSER (1-OP-1 EUR CASHFLOWS & DEDUPLICATIE)
+# TRADE REPUBLIC CSV PARSER (NETTO DIVIDENDBELASTING, GEEN MIGRATION-RUIS)
 # =====================================================================
 def _to_float_eu(val) -> float:
     if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -336,8 +343,10 @@ def _to_float_eu(val) -> float:
 
 def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
     """
-    Leest Trade Republic CSV-exports in (ondersteunt o.a. pytr, Portfolio Performance, TR export).
-    Retourneert `(transactions_list, unmapped_isins)`.
+    Leest Trade Republic CSV-exports exact in:
+      - Slaat netto-nul MIGRATION-rijen over (voorkomt ruis)
+      - Neemt `fee` en `tax` (bronbelasting op dividend) exact mee
+      - Sorteert op `datetime` zodat intra-day volgorde klopt
     """
     df = pd.read_csv(uploaded_file)
     cols_lower = {c.lower().strip(): c for c in df.columns}
@@ -348,7 +357,8 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
                 return cols_lower[n]
         return None
 
-    c_date = _col("date", "timestamp", "datum")
+    c_dt = _col("datetime", "timestamp")
+    c_date = _col("date", "datum", "timestamp")
     c_type = _col("type", "transaction_type", "actie")
     c_sym = _col("symbol", "isin", "ticker")
     c_class = _col("asset_class", "assetclass", "class", "category")
@@ -356,19 +366,25 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
     c_price = _col("price", "koers")
     c_amount = _col("amount", "value", "total", "bedrag")
     c_fee = _col("fee", "fees", "commission", "kosten")
+    c_tax = _col("tax", "belasting", "withholding_tax")
 
     if not c_date or not c_type or not c_sym:
         raise ValueError("CSV mist verplichte kolommen (date, type, symbol/isin).")
 
     isin_map = get_effective_isin_map()
-    valid_types = {"BUY", "SELL", "DIVIDEND", "MIGRATION", "SPLIT", "REVERSE_SPLIT"}
+    # MIGRATION bewust weggelaten (is een netto-nul overboeking tussen bewaarrekeningen)
+    valid_types = {"BUY", "SELL", "DIVIDEND", "SPLIT", "REVERSE_SPLIT"}
     parsed_txs = []
     unmapped = set()
     dup_counter: dict[tuple, int] = {}
 
     df_sorted = df.copy()
-    df_sorted["_dt_sort"] = df_sorted[c_date].apply(lambda x: parse_date_safe(x) or date(1970, 1, 1))
-    df_sorted = df_sorted.sort_values("_dt_sort")
+    df_sorted["_dt_only"] = df_sorted[c_date].apply(lambda x: parse_date_safe(x) or date(1970, 1, 1))
+    if c_dt:
+        df_sorted["_ts_sort"] = df_sorted[c_dt].astype(str)
+        df_sorted = df_sorted.sort_values(["_dt_only", "_ts_sort"], kind="mergesort")
+    else:
+        df_sorted = df_sorted.sort_values("_dt_only", kind="mergesort")
 
     for _, row in df_sorted.iterrows():
         raw_type = str(row[c_type]).strip().upper()
@@ -388,17 +404,16 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
         if ticker == isin and len(isin) == 12 and isin[:2].isalpha():
             unmapped.add(isin)
 
-        dt_val = row["_dt_sort"]
+        dt_val = row["_dt_only"]
         dt_str = dt_val.strftime("%Y-%m-%d")
         shares_raw = _to_float_eu(row[c_shares]) if c_shares else 0.0
         price_raw = _to_float_eu(row[c_price]) if c_price else 0.0
         amount_raw = _to_float_eu(row[c_amount]) if c_amount else 0.0
         fee_raw = abs(_to_float_eu(row[c_fee])) if c_fee else 0.0
+        tax_raw = abs(_to_float_eu(row[c_tax])) if c_tax else 0.0
 
         amount_eur = abs(amount_raw) if abs(amount_raw) > 1e-9 else abs(shares_raw * price_raw)
-        if raw_type == "SELL":
-            shares_val = abs(shares_raw)
-        elif raw_type == "BUY":
+        if raw_type in ("BUY", "SELL"):
             shares_val = abs(shares_raw)
         else:
             shares_val = shares_raw
@@ -420,6 +435,7 @@ def parse_tr_csv(uploaded_file) -> tuple[list[dict], list[str]]:
             "price_eur": round(price_eur, 6),
             "amount_eur": round(amount_eur, 4),
             "fee_eur": round(fee_raw, 4),
+            "tax_eur": round(tax_raw, 4),
             "source": "tr_csv",
         })
 
@@ -446,7 +462,6 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
     if not isinstance(data, dict):
         return
 
-    # 1. Settings
     if isinstance(data.get("settings"), dict):
         merged = DEFAULT_SETTINGS.copy()
         merged.update(data["settings"])
@@ -457,14 +472,12 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
         else:
             save_settings(merged)
 
-    # 2. Custom ISIN map
     if isinstance(data.get("custom_isin_map"), dict):
         if conn is not None:
             conn.execute("INSERT OR REPLACE INTO kv_store (key, value_json) VALUES ('custom_isin_map', ?)", (json.dumps(data["custom_isin_map"]),))
         else:
             save_custom_isin_map(data["custom_isin_map"])
 
-    # 3. Wishlist
     raw_w = data.get("wishlist", data.get("w", []))
     if isinstance(raw_w, list):
         clean_w = []
@@ -490,7 +503,6 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
         else:
             save_wishlist(clean_w)
 
-    # 4. Thesis notes
     if isinstance(data.get("thesis_notes"), list):
         for n in data["thesis_notes"]:
             if isinstance(n, dict) and n.get("ticker"):
@@ -502,17 +514,18 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
                 else:
                     save_thesis(n["ticker"], n.get("why_own", ""), n.get("buy_rule", ""), n.get("sell_rule", ""))
 
-    # 5. Transacties (v2 of legacy v1)
     tx_to_insert = []
     raw_txs = data.get("transactions", [])
     if isinstance(raw_txs, list) and raw_txs:
         for i, t in enumerate(raw_txs):
             if not isinstance(t, dict) or not t.get("ticker"):
                 continue
+            tx_type = str(t.get("tx_type") or t.get("type") or "BUY").upper()
+            if tx_type == "MIGRATION":
+                continue
             dt = parse_date_safe(t.get("tx_date") or t.get("date")) or date.today()
             dt_str = dt.strftime("%Y-%m-%d")
             ticker = str(t["ticker"]).strip().upper()
-            tx_type = str(t.get("tx_type") or t.get("type") or "BUY").upper()
             shares = float(t.get("shares", 0.0) or 0.0)
             amount_eur = float(t.get("amount_eur", 0.0) or 0.0)
             isin = str(t.get("isin", "")).strip().upper()
@@ -528,10 +541,10 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
                 "price_eur": float(t.get("price_eur", 0.0) or (amount_eur / abs(shares) if abs(shares) > 1e-9 else 0.0)),
                 "amount_eur": amount_eur,
                 "fee_eur": float(t.get("fee_eur", 0.0) or 0.0),
+                "tax_eur": float(t.get("tax_eur", 0.0) or 0.0),
                 "source": str(t.get("source", "backup")),
             })
     elif isinstance(data.get("portfolio"), list):
-        # Migreer v1 portfolio zonder losse transacties
         for i, p in enumerate(data["portfolio"]):
             if not isinstance(p, dict) or not p.get("ticker"):
                 continue
@@ -554,6 +567,7 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
                 "price_eur": max(0.0, inleg) / amt if amt > 0 else 0.0,
                 "amount_eur": max(0.0, inleg),
                 "fee_eur": 0.0,
+                "tax_eur": 0.0,
                 "source": "legacy_migration",
             })
 
@@ -565,12 +579,13 @@ def import_backup_dict(data: dict, conn: sqlite3.Connection | None = None, repla
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO transactions
-                    (tx_hash, tx_date, isin, ticker, tx_type, asset_class, shares, price_eur, amount_eur, fee_eur, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (tx_hash, tx_date, isin, ticker, tx_type, asset_class, shares, price_eur, amount_eur, fee_eur, tax_eur, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tx["tx_hash"], tx["tx_date"], tx["isin"], tx["ticker"], tx["tx_type"],
-                        tx["asset_class"], tx["shares"], tx["price_eur"], tx["amount_eur"], tx["fee_eur"], tx["source"],
+                        tx["asset_class"], tx["shares"], tx["price_eur"], tx["amount_eur"],
+                        tx["fee_eur"], tx["tax_eur"], tx["source"],
                     ),
                 )
             conn.commit()

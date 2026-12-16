@@ -27,6 +27,7 @@ from storage import (
     load_custom_isin_map,
     load_settings,
     load_thesis_map,
+    load_tr_cash_summary,
     load_transactions,
     load_wishlist,
     parse_tr_csv,
@@ -34,6 +35,7 @@ from storage import (
     save_custom_isin_map,
     save_settings,
     save_thesis,
+    save_tr_cash_summary,
     save_wishlist,
     upsert_transactions,
 )
@@ -60,6 +62,7 @@ from analytics import (
 )
 from tax_fire import (
     calculate_box3_comparison,
+    estimate_portfolio_value_on_date,
     extract_year_ledger_summary,
     simulate_fire_with_tax_drag,
 )
@@ -147,6 +150,7 @@ def render_dashboard() -> None:
     transactions = load_transactions()
     wishlist = load_wishlist()
     thesis_map = load_thesis_map()
+    tr_cash_summary = load_tr_cash_summary()
 
     if "search_results" not in st.session_state:
         st.session_state["search_results"] = []
@@ -160,7 +164,11 @@ def render_dashboard() -> None:
 
     with st.sidebar.expander("🎯 Portefeuillebeleid & Koersbron", expanded=False):
         with st.form("policy_form"):
-            s_cash = st.number_input("Vrije Cash / Spaarbuffer (€)", 0.0, 1_000_000.0, float(settings["cash_eur"]), 100.0)
+            s_cash = st.number_input(
+                "Vrije Cash / Spaarbuffer (€)",
+                0.0, 5_000_000.0, float(settings["cash_eur"]), 100.0,
+                help="Wordt bij CSV-import automatisch gevuld met je actuele Trade Republic cashsaldo.",
+            )
             s_etf = st.slider("Doelweging Core All-World ETF (%)", 0, 100, int(settings["target_etf_pct"]))
             s_cap = st.slider("Max Cap per los aandeel (%)", 3, 30, int(settings["max_position_cap_pct"]))
             s_dca = st.number_input("Standaard Wekelijkse DCA (€)", 0.0, 10000.0, float(settings["weekly_dca_eur"]), 25.0)
@@ -193,9 +201,17 @@ def render_dashboard() -> None:
     )
     if up_csv and st.sidebar.button("📥 Verwerk CSV", type="primary", use_container_width=True):
         try:
-            parsed_txs, unmapped = parse_tr_csv(up_csv)
+            parsed_txs, unmapped, cash_sum = parse_tr_csv(up_csv)
             added, skipped = upsert_transactions(parsed_txs, replace_all=replace_csv)
-            st.sidebar.success(f"{added} transacties verwerkt ({skipped} duplicaten overgeslagen).")
+            if cash_sum:
+                save_tr_cash_summary(cash_sum)
+                if cash_sum.get("current_cash_eur", 0.0) > 0:
+                    settings["cash_eur"] = float(cash_sum["current_cash_eur"])
+                    save_settings(settings)
+            st.sidebar.success(
+                f"{added} transacties verwerkt ({skipped} duplicaten). "
+                f"TR spaarsaldo: € {cash_sum.get('current_cash_eur', 0.0):,.2f}."
+            )
             if unmapped:
                 st.sidebar.warning(f"Onbekende ISIN's (koppel in Tab Posities): {', '.join(unmapped)}")
             time.sleep(0.5)
@@ -303,7 +319,7 @@ def render_dashboard() -> None:
             k1.metric(
                 "Belegd Vermogen (Brokerage)",
                 f"€ {total_val:,.2f}",
-                delta=f"Incl. netto div: € {total_val + acb['total_dividends_eur']:,.0f}",
+                delta=f"TR Cash: € {cash_eur:,.0f} | Incl. div: € {total_val + acb['total_dividends_eur']:,.0f}" if cash_eur > 0 else f"Incl. netto div: € {total_val + acb['total_dividends_eur']:,.0f}",
                 delta_color="off",
             )
             k2.metric(
@@ -435,9 +451,10 @@ Een All-World ETF bestaat voor ca. 62% uit Amerikaanse bedrijven en ca. 25% uit 
         render_help_button(
             "Uitleg kolommen & verschilcheck met Trade Republic",
             """
-* **Bron & Koers-tijd:** Laat zien welke beurs en welk tijdstip gebruikt is. Tussen 08:00 en 15:30 CET worden directe Xetra EUR-koersen gebruikt; zodra Wall Street open is (15:30–22:30 CET) schakelt de app automatisch over op live US-koersen × EUR/USD zodat je niet op oude 17:30-slotkoersen kijkt.
+* **Bron & Koers-tijd:** Laat zien welke beurs en welk tijdstip gebruikt is. Tussen 08:00 en 15:30 CET worden directe Xetra EUR-koersen gebruikt; zodra Wall Street open is (15:30–22:30 CET) schakelt de app automatisch over op live US-koersen × EUR/USD.
 * **Buy-in (€):** Gemiddelde aankoopprijs per stuk (Average Cost Basis), gelijk aan Trade Republic.
 * **TR Koerswinst (€) & %:** Ongerealiseerde koerswinst op je huidige stukken (excl. dividend).
+* **Gerealiseerde Winst:** Alle gerealiseerde winst uit zowel deelverkopen (op nog open posities) als volledig verkochte (gesloten) posities.
 * **Ontv. Div (€):** Netto ontvangen dividend na ingehouden bronbelasting.
             """,
         )
@@ -447,7 +464,7 @@ Een All-World ETF bestaat voor ca. 62% uit Amerikaanse bedrijven en ca. 25% uit 
             r1, r2, r3, r4 = st.columns(4)
             r1.metric("TR Openstaande Inleg", f"€ {acb['total_open_cost_eur']:,.2f}", f"Netto bank-inleg: € {acb['total_net_invested_eur']:,.2f}", delta_color="off")
             r2.metric("TR Ongerealiseerde Winst", f"€ {acb['total_unrealized_eur']:+,.2f}", f"{unr_pct_t2:+.2f}% op Buy-in")
-            r3.metric("Gerealiseerde Winst", f"€ {acb['total_realized_eur']:+,.2f}", f"Gesloten posities: € {acb['closed_realized_eur']:+,.0f}", delta_color="off")
+            r3.metric("Gerealiseerde Winst", f"€ {acb['total_realized_eur']:+,.2f}", f"Gesloten posities (incl. div): € {acb['closed_realized_eur']:+,.0f}", delta_color="off")
             r4.metric("Netto Ontvangen Dividend", f"€ {acb['total_dividends_eur']:,.2f}", f"Bruto: € {acb['total_dividends_gross_eur']:,.2f}", delta_color="off")
 
             with st.expander("🔍 TR-Verschilcheck: vergelijk direct met je Trade Republic app"):
@@ -556,7 +573,6 @@ Een All-World ETF bestaat voor ca. 62% uit Amerikaanse bedrijven en ca. 25% uit 
 * **Balans & Veiligheid:** **Net Debt / EBITDA** (in hoeveel jaar het bedrijf zijn schuld kan aflossen; onder 1,5x is ijzersterk; negatief betekent meer cash dan schuld).
 * **Groei:** Gemiddelde jaarlijkse groei van omzet en vrije kasstroom over 3 jaar.
 * **Waardering:** **FCF Yield** (vrije kasstroom gedeeld door beurswaarde; hoger = goedkoper) en **Forward / Trailing P/E**.
-* Pijlers zonder data worden niet kunstmatig op 5,0 gezet maar netjes buiten de weging gelaten.
 
 **2. Wat is een Reverse-DCF?**
 Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar per jaar moet groeien* om de huidige beurskoers waar te maken. Ligt die ingeprijsde groei duidelijk lager dan de historische groei van het bedrijf, dan betaal je een aantrekkelijke prijs.
@@ -748,21 +764,25 @@ Rekent terug *hoe hard de vrije kasstroom de komende 10 jaar per jaar moet groei
     # -----------------------------------------------------------------
     # TAB 4: PORTFOLIO RATING, TIMING-EERLIJKE BENCHMARK & WISHLIST
     # -----------------------------------------------------------------
+    hist_eur_df_shared = pd.DataFrame()
     with tabs[3]:
         st.subheader("🏆 Portfolio Rating, Benchmark & Risicoprofiel")
         render_help_button(
-            "Uitleg: Rapportcijfer, Standaard Wekelijkse Benchmark & 3-Staps Attributie",
+            "Uitleg: Rating, Sharpe, Beta, DALBAR, SPIVA & 3-Staps Attributie",
             """
-**1. Hoofd-benchmark: Standaard Vaste Wekelijkse ETF (Timing telt mee als skill!)**
+**1. Hoofd-benchmark: Standaard Vaste Wekelijkse ETF (Timing telt mee als skill)**
 We vergelijken jouw resultaat met een passieve belegger die **exact hetzelfde totale netto bedrag** braaf elke week gelijkmatig in de gekozen ETF (bijv. WEBN of VWCE) stortte. Extra kopen in beursdips wordt zo terecht als **jouw verdienste** gerekend.
 
-**2. De 3-Staps Performance Attributie (Waar komt je rendement vandaan?)**
+**2. De 3-Staps Performance Attributie**
 * **Passieve Basis:** Wat een standaard wekelijkse ETF-inleg had opgeleverd.
 * **+ Timing-Skill:** Extra euro's verdiend door juist in dips meer bij te storten.
 * **+ Aandelenselectie:** Wat je losse aandelen extra (of minder) deden t.o.v. de ETF op dezelfde aankoopdata.
 
-**3. Portfolio Rating (0–10)**
-Weegt 5 objectieve pijlers: Rendement & Alpha (30%), Risico-efficiëntie / Sharpe & Drawdown (20%), Timing & DCA-discipline (15%), Spreiding & 10%-cap naleving (20%) en Portefeuillebalans (15%), direct vergeleken met particuliere beleggers (DALBAR), actieve fondsen (SPIVA) en 50 jaar MSCI World.
+**3. Termen in lekentaal**
+* **Sharpe / Sortino:** Hoeveel rendement je krijgt per eenheid schommeling (hoger = rustiger weg omhoog; wereldmarkt-gemiddelde is ca. 0,50). Sortino kijkt alleen naar dalingen.
+* **Beta:** Hoe heftig je portefeuille meebeweegt met de markt (1,00 = gelijk aan de markt; onder 1,00 = iets rustiger).
+* **DALBAR:** Amerikaans langlopend onderzoek waaruit blijkt dat de gemiddelde particuliere belegger ca. 3,5%/jr achterblijft op de markt door emotionele timing (kopen op pieken, verkopen in dips).
+* **SPIVA:** Jaarlijkse scorekaart van S&P waaruit blijkt dat >85% van professionele actieve fondsen de index na kosten niet verslaat.
             """,
         )
 
@@ -780,18 +800,17 @@ Weegt 5 objectieve pijlers: Rendement & Alpha (30%), Risico-efficiëntie / Sharp
             dl_tickers = tuple(sorted(set(all_tx_tickers) | {bm_choice[0]}))
 
             with st.spinner("Gevectoriseerde historie + historische FX & Rating berekenen..."):
-                hist_eur_df, _ = fetch_historical_prices_and_fx(dl_tickers, start_str)
+                hist_eur_df_shared, _ = fetch_historical_prices_and_fx(dl_tickers, start_str)
 
             bm_res = compute_historical_performance_and_benchmark(
-                transactions, hist_eur_df, live_quotes=quotes, benchmark_ticker=bm_choice[0], scope=scope_code,
+                transactions, hist_eur_df_shared, live_quotes=quotes, benchmark_ticker=bm_choice[0], scope=scope_code,
                 risk_free_pct=float(settings.get("risk_free_rate_pct", 2.5)),
             )
 
             if bm_res:
                 top_10 = [p["Ticker"] for p in positions[:10]]
-                corr_df, clusters = compute_correlation_clusters(hist_eur_df, top_10, threshold=0.72)
+                corr_df, clusters = compute_correlation_clusters(hist_eur_df_shared, top_10, threshold=0.72)
 
-                # --- BLOK 1: PORTFOLIO RATING SCORECARD & PEER PERSPECTIEF ---
                 rating = compute_portfolio_rating(
                     positions, bm_res, regions, sectors, clusters, acb["dca_monthly"],
                     target_etf_pct=float(settings["target_etf_pct"]),
@@ -819,7 +838,6 @@ Weegt 5 objectieve pijlers: Rendement & Alpha (30%), Risico-efficiëntie / Sharp
                     st.dataframe(pd.DataFrame(rating["peers"]), use_container_width=True, hide_index=True)
 
                 st.divider()
-                # --- BLOK 2: HOOFD-BENCHMARK (STANDAARD WEKELIJKSE DCA) & 3-STAPS ATTRIBUTIE ---
                 st.markdown(f"##### ⚖️ Jouw Portefeuille vs. Standaard Wekelijkse {bm_choice[0]} (€ {bm_res['weekly_amt_eur']:,.0f}/week × {bm_res['n_weeks']} weken)")
                 rk1, rk2, rk3, rk4 = st.columns(4)
                 rk1.metric(
@@ -932,48 +950,137 @@ Weegt 5 objectieve pijlers: Rendement & Alpha (30%), Risico-efficiëntie / Sharp
             st.caption("Je wishlist is leeg. Voeg aandelen toe via Tab 3 (Kwaliteit & Reverse-DCF).")
 
     # -----------------------------------------------------------------
-    # TAB 5: BOX 3 (EXACT TEGENBEWIJS) & FIRE MET 2029+ TAX-DRAG
+    # TAB 5: BOX 3 (EXACT VOORINGEVULD UIT CSV + HIST. PEILDATUM) & FIRE
     # -----------------------------------------------------------------
     with tabs[4]:
-        st.subheader("🇳🇱 Box 3 Vermogensbelasting & FIRE Simulator")
+        st.subheader("🇳🇱 Box 3 Vermogensbelasting (Automatisch uit CSV) & FIRE")
         render_help_button(
-            "Uitleg: Box 3 Tegenbewijs & het nieuwe stelsel vanaf 2029",
+            "Uitleg: Hoe de Box 3 berekening werkt (Forfaitair vs. Tegenbewijs)",
             """
-**1. Forfaitair vs. Tegenbewijs (2025 / 2026)**
-* **Forfaitair:** Fictief rendement (ca. 6% op beleggingen), mét heffingsvrij vermogen (ca. € 59.357 p.p., dubbel met fiscaal partner).
-* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Dividend + Rente`. **Let op:** bij tegenbewijs geldt géén heffingsvrij vermogen (36% vanaf de eerste euro winst). Je kiest altijd het laagste van de twee.
+**1. Automatisch uit je Trade Republic CSV ingevuld:**
+* **Beleggingen 1 januari:** Berekend uit je exacte aandelenposities op 31 december van het voorgaande jaar × de historische EUR-slotkoersen van die datum.
+* **TR Spaargeld 1 januari & TR Spaarrente:** Rechtstreeks gereconstrueerd uit alle kastransacties en maandelijkse `INTEREST_PAYMENT`-regels in je CSV.
+* **Netto Stortingen & Bruto Dividend:** Direct uit je transactie-grootboek van dat jaar. Voor de Tegenbewijsregeling telt **bruto dividend** (ingehouden buitenlandse bronbelasting verreken je apart).
+* Heb je daarnaast nog spaargeld op een andere bank (zoals een betaal- of spaarrekening)? Vul dat in bij **Overig spaargeld buiten TR**.
 
-**2. FIRE Simulator met 2029+ Tax-Drag**
-Vanaf 2029 geldt naar verwachting **vermogensaanwasbelasting**: elk jaar 36% belasting over je werkelijke jaarwinst boven het heffingsvrije resultaat (ca. € 1.800 p.p.).
+**2. Forfaitair vs. Tegenbewijs (2025 / 2026)**
+* **Forfaitair:** Officiële Belastingdienst-percentages (2026: sparen 1,28%, beleggen 6,00%; 2025: sparen 1,37%, beleggen 5,88%) mét **heffingsvrij vermogen** (€ 59.357 p.p. in 2026; dubbel met partner).
+* **Tegenbewijs (Werkelijk Rendement):** `(Eindwaarde − Beginwaarde − Netto stortingen) + Bruto Dividend + Spaarrente − Schuldrente`. **Let op:** bij tegenbewijs vervalt het heffingsvrije vermogen (36% vanaf de eerste euro winst). Je kiest altijd de laagste van beide.
             """,
         )
 
+        top_b1, top_b2 = st.columns([1.0, 1.5])
+        b3_year = top_b1.selectbox("Belastingjaar", [2026, 2025], index=0)
+        has_partner = top_b2.checkbox("Fiscaal partner (verdubbelt heffingsvrij vermogen & schuldendrempel)", value=True)
+
+        yr_ledger = extract_year_ledger_summary(transactions, b3_year)
+        jan1_date = date(b3_year - 1, 12, 31)
+        dec31_date = date(b3_year, 12, 31)
+
+        val_jan1_est, n_pos_jan1, jan1_src = estimate_portfolio_value_on_date(transactions, jan1_date, hist_eur_df_shared)
+        if b3_year >= date.today().year:
+            val_dec31_est = round(total_val, 2)
+            dec31_src = "Actuele live marktwaarde"
+        else:
+            val_dec31_est, _, dec31_src = estimate_portfolio_value_on_date(transactions, dec31_date, hist_eur_df_shared)
+
+        tr_spaar_jan1_auto = float((tr_cash_summary.get("jan1_balance_by_year") or {}).get(str(b3_year), 0.0))
+        tr_rente_auto = float((tr_cash_summary.get("interest_by_year") or {}).get(str(b3_year), 0.0))
+
+        if tr_cash_summary.get("last_csv_date"):
+            st.info(
+                f"📂 **Automatisch uit je Trade Republic CSV (`{tr_cash_summary['last_csv_date']}`):**  \n"
+                f"• **TR Beleggingen 1 jan {b3_year}:** € {val_jan1_est:,.2f} ({n_pos_jan1} posities via *{jan1_src}*)  \n"
+                f"• **TR Spaargeld 1 jan {b3_year}:** € {tr_spaar_jan1_auto:,.2f} | **TR Ontvangen Rente {b3_year}:** € {tr_rente_auto:,.2f}  \n"
+                f"• **Netto stortingen {b3_year}:** € {yr_ledger['net_deposits_eur']:,.2f} | **Bruto dividend {b3_year}:** € {yr_ledger['dividends_gross_eur']:,.2f} (bronbelasting € {yr_ledger['dividends_tax_eur']:,.2f})"
+            )
+        else:
+            st.warning("💡 Upload links eenmalig je **Trade Republic CSV** om je TR-spaarsaldo op 1 januari en ontvangen TR-spaarrente automatisch in te vullen.")
+
         b_col1, b_col2 = st.columns(2)
         with b_col1:
-            b3_year = st.selectbox("Belastingjaar", [2026, 2025], index=0)
-            has_partner = st.checkbox("Fiscaal partner (verdubbelt heffingsvrij vermogen)", value=True)
-            yr_ledger = extract_year_ledger_summary(transactions, b3_year)
-            st.caption(f"Uit je transactie-grootboek ({b3_year}): netto stortingen **€ {yr_ledger['net_deposits_eur']:,.2f}**, dividend **€ {yr_ledger['dividends_eur']:,.2f}**.")
-
-            bel_jan1 = st.number_input("Beleggingen 1 januari (€)", 0.0, 5_000_000.0, round(max(0.0, total_val - yr_ledger["net_deposits_eur"]), 0), 1000.0)
-            spaar_jan1 = st.number_input("Spaargeld 1 januari (€)", 0.0, 5_000_000.0, float(cash_eur), 1000.0)
-            schuld_jan1 = st.number_input("Box 3 Schulden 1 januari (€)", 0.0, 5_000_000.0, 0.0, 1000.0)
+            st.markdown(f"##### 1. Vermogen op Peildatum (1 januari {b3_year})")
+            bel_jan1 = st.number_input(
+                f"Beleggingen 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_jan1_est, 2)), 500.0,
+                key=f"b3_bel_j1_{b3_year}",
+                help="Automatisch berekend uit je posities op 31-12 en historische slotkoersen. Je kunt het exacte bedrag van je TR jaaroverzicht invullen.",
+            )
+            tr_spaar_jan1 = st.number_input(
+                f"TR Spaargeld 1 jan {b3_year} (€)", 0.0, 5_000_000.0, float(round(tr_spaar_jan1_auto, 2)), 250.0,
+                key=f"b3_tr_sp_{b3_year}",
+            )
+            overig_spaar_jan1 = st.number_input(
+                f"Overig Spaargeld buiten TR op 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
+                key=f"b3_ov_sp_{b3_year}",
+                help="Bijv. betaal- en spaarrekeningen bij andere banken van jou en je partner samen.",
+            )
+            schuld_jan1 = st.number_input(
+                f"Box 3 Schulden 1 jan {b3_year} (€)", 0.0, 5_000_000.0, 0.0, 500.0,
+                key=f"b3_sch_{b3_year}",
+            )
 
         with b_col2:
-            bel_dec31 = st.number_input("Beleggingen 31 december / Huidig (€)", 0.0, 5_000_000.0, round(total_val, 0), 1000.0)
-            net_stort = st.number_input("Netto Stortingen in dit jaar (Koop − Verkoop, €)", -1_000_000.0, 1_000_000.0, float(yr_ledger["net_deposits_eur"]), 250.0)
-            ontv_div = st.number_input("Ontvangen Dividend in dit jaar (€)", 0.0, 500_000.0, float(yr_ledger["dividends_eur"]), 50.0)
-            ontv_rente = st.number_input("Ontvangen Spaarrente in dit jaar (€)", 0.0, 100_000.0, round(spaar_jan1 * 0.025, 0), 50.0)
+            st.markdown(f"##### 2. Werkelijk Rendement in {b3_year} (Tegenbewijs)")
+            bel_dec31 = st.number_input(
+                f"Beleggingen 31 dec / Huidig {b3_year} (€)", 0.0, 5_000_000.0, float(round(val_dec31_est, 2)), 500.0,
+                key=f"b3_bel_d31_{b3_year}",
+                help=f"Bron: {dec31_src}",
+            )
+            net_stort = st.number_input(
+                f"Netto Stortingen in {b3_year} (Koop − Verkoop, €)", -1_000_000.0, 1_000_000.0, float(yr_ledger["net_deposits_eur"]), 250.0,
+                key=f"b3_nst_{b3_year}",
+            )
+            ontv_div = st.number_input(
+                f"Bruto Ontvangen Dividend in {b3_year} (€)", 0.0, 500_000.0, float(yr_ledger["dividends_gross_eur"]), 50.0,
+                key=f"b3_div_{b3_year}",
+            )
+            r_c1, r_c2 = st.columns(2)
+            tr_rente = r_c1.number_input(
+                f"TR Spaarrente {b3_year} (€)", 0.0, 100_000.0, float(round(tr_rente_auto, 2)), 25.0,
+                key=f"b3_tr_r_{b3_year}",
+            )
+            overig_rente = r_c2.number_input(
+                "Overige Rente buiten TR (€)", 0.0, 100_000.0, 0.0, 25.0,
+                key=f"b3_ov_r_{b3_year}",
+            )
+
+        totaal_spaar_jan1 = tr_spaar_jan1 + overig_spaar_jan1
+        totaal_rente = tr_rente + overig_rente
 
         b3 = calculate_box3_comparison(
-            b3_year, has_partner, bel_jan1, spaar_jan1, schuld_jan1,
-            bel_dec31, net_stort, ontv_div, ontv_rente,
+            b3_year, has_partner, bel_jan1, totaal_spaar_jan1, schuld_jan1,
+            bel_dec31, net_stort, ontv_div, totaal_rente,
         )
+
+        st.caption(f"ℹ️ {b3['status_note']} | Heffingsvrij vermogen: **€ {b3['vrijstelling_tot']:,.0f}**")
+        for w_msg in b3["warnings"]:
+            st.warning(f"⚠️ {w_msg}")
+
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Forfaitaire Belasting", f"€ {b3['tax_forfaitair']:,.2f}", f"Grondslag: € {b3['grondslag']:,.0f}", delta_color="off")
-        m2.metric("Werkelijk Rendement", f"€ {b3['werkelijk_rendement']:+,.2f}", f"Koerswinst: € {b3['koerswinst_beleggingen']:+,.0f}", delta_color="off")
-        m3.metric("Tegenbewijs Belasting (36%)", f"€ {b3['tax_werkelijk']:,.2f}", "Geen heffingsvrij vermogen", delta_color="off")
-        m4.metric("Laagste Belasting", f"€ {b3['optimal_tax']:,.2f}", f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})", delta_color="off")
+        m1.metric(
+            "Forfaitaire Belasting",
+            f"€ {b3['tax_forfaitair']:,.2f}",
+            f"Grondslag: € {b3['grondslag']:,.0f} ({b3['tot_forf_pct']:.2f}% forf.)",
+            delta_color="off",
+        )
+        m2.metric(
+            "Werkelijk Rendement",
+            f"€ {b3['werkelijk_rendement']:+,.2f}",
+            f"Koerswinst: € {b3['koerswinst_beleggingen']:+,.0f} | Beleg.: {b3['bel_real_pct']:+.1f}%",
+            delta_color="off",
+        )
+        m3.metric(
+            "Tegenbewijs Belasting (36%)",
+            f"€ {b3['tax_werkelijk']:,.2f}",
+            "Geen heffingsvrij vermogen",
+            delta_color="off",
+        )
+        m4.metric(
+            "Laagste Belasting",
+            f"€ {b3['optimal_tax']:,.2f}",
+            f"Kies: {b3['best_regime']} (Bespaar € {b3['besparing']:,.0f})",
+            delta_color="off",
+        )
 
         st.divider()
         st.subheader("🚀 FIRE & Vervroegd Pensioen Simulator (incl. Box 3 2029+ Tax-Drag)")

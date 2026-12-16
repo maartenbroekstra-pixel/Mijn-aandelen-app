@@ -144,6 +144,7 @@ def compute_acb_positions(transactions: list[dict], quotes: dict[str, dict | Non
         active_rows.append({
             "Ticker": t,
             "Bron": q.get("quote_source", t),
+            "Koers-tijd": q.get("quote_time", "Onbekend"),
             "ISIN": L["isin"],
             "Naam": q.get("name") or KNOWN_TICKER_META.get(t, {}).get("name", t),
             "Type": "ETF" if is_etf else "Aandeel",
@@ -260,7 +261,6 @@ def compute_xirr(transactions: list[dict], current_value_eur: float, include_fee
 
 
 def compute_stocks_vs_own_etfs(transactions: list[dict], quotes: dict[str, dict | None], include_fees: bool = True) -> dict:
-    """Vergelijkt jouw werkelijke losse aandelen rechtstreeks met jouw werkelijke eigen ETF-posities (WEBN/VWCE)."""
     st_tx = [t for t in transactions if t.get("asset_class") != "FUND"]
     etf_tx = [t for t in transactions if t.get("asset_class") == "FUND"]
     st_acb = compute_acb_positions(st_tx, quotes, include_fees=include_fees)
@@ -286,7 +286,7 @@ def compute_stocks_vs_own_etfs(transactions: list[dict], quotes: dict[str, dict 
 
 
 # =====================================================================
-# 3. SPLIT-GECORRIGEERDE VALUATION-TO-VALUATION TWR, DCA-BENCHMARK & XIRR
+# 3. 3-STAPS BENCHMARK (STANDAARD WEKELIJKSE DCA + TIMING + SELECTIE)
 # =====================================================================
 def _split_adjust_transactions_for_yahoo(transactions: list[dict]) -> list[dict]:
     by_ticker: dict[str, list[dict]] = {}
@@ -348,10 +348,11 @@ def compute_historical_performance_and_benchmark(
     risk_free_pct: float = 2.5,
 ) -> dict | None:
     """
-    1. Gebruikt Valuation-to-Valuation dagrendement (alleen koersverandering op stukken van GISTEREN),
-       zodat grote stortingen of intraday koersverschillen NOOIT meer spook-pieken in de TWR geven.
-    2. Verankert de slotdag exact op `live_quotes` zodat Tab 4 1-op-1 aansluit op Tab 1.
-    3. Houdt `port_brokerage_eur` (openstaande waarde) en `cum_div` (netto cash-dividend) apart zichtbaar.
+    Berekent naast de zuivere Valuation-to-Valuation TWR twee heldere benchmarks:
+      1. Standaard Vaste Wekelijkse DCA in benchmark (exact hetzelfde totale netto bedrag
+         gelijkmatig elke maandag ingelegd -> erkent jouw dip-timing als echte skill).
+      2. Variabele-Timing Benchmark (exact jouw eigen aan/verkoopdata in de ETF) voor de
+         3-staps Performance Attributie: Passieve basis + Timing-skill + Aandelenselectie.
     """
     if not transactions or hist_eur_df.empty or benchmark_ticker not in hist_eur_df.columns:
         return None
@@ -364,7 +365,6 @@ def compute_historical_performance_and_benchmark(
     if not scoped_tx:
         return None
 
-    # Kopieer hist_eur_df en veranker laatste dag op live_quotes voor 1-op-1 gelijkheid met Tab 1
     prices_df = hist_eur_df.copy()
     last_idx = prices_df.index[-1]
     if live_quotes:
@@ -384,12 +384,12 @@ def compute_historical_performance_and_benchmark(
     fallback_cost: dict[str, float] = {}
     cum_div = 0.0
     cum_net_invested = 0.0
-    bm_units = 0.0
+    var_bm_units = 0.0
 
     port_xirr_flows: list[tuple[date, float]] = []
-    bm_xirr_flows: list[tuple[date, float]] = []
+    var_bm_xirr_flows: list[tuple[date, float]] = []
 
-    dates, port_vals, bm_vals, net_inlegs, daily_twr_rets = [], [], [], [], []
+    dates, port_vals, var_bm_vals, net_inlegs, daily_twr_rets = [], [], [], [], []
     prev_pv = 0.0
 
     def _value_holdings(day_ts: pd.Timestamp) -> float:
@@ -410,15 +410,12 @@ def compute_historical_performance_and_benchmark(
             if tx["tx_type"] == "DIVIDEND":
                 div_today += max(0.0, abs(float(tx.get("amount_eur", 0.0))) - abs(float(tx.get("tax_eur", 0.0))))
 
-        # STAP 1: Zuivere Valuation-to-Valuation TWR op de stukken die je GISTEREN al bezat
         if prev_pv > 250.0:
             pv_old_at_today = _value_holdings(d)
             r_d = ((pv_old_at_today + div_today) / prev_pv) - 1.0
-            # Alleen extreme datafouten (>35% in 1 dag op hele portefeuille) afvangen
             if -0.35 < r_d < 0.35:
                 daily_twr_rets.append(r_d)
 
-        # STAP 2: Verwerk aankopen, verkopen en dividenden van VANDAAG
         bm_p = float(bm_series.loc[d])
         for tx in day_txs:
             t = tx["ticker"]
@@ -435,24 +432,23 @@ def compute_historical_performance_and_benchmark(
                 fallback_cost[t] = fallback_cost.get(t, 0.0) + cost
                 cum_net_invested += cost
                 port_xirr_flows.append((tx_dt, -cost))
-                bm_xirr_flows.append((tx_dt, -cost))
+                var_bm_xirr_flows.append((tx_dt, -cost))
                 if bm_p > 0:
-                    bm_units += cost / bm_p
+                    var_bm_units += cost / bm_p
             elif tt == "SELL":
                 proc = max(0.0, amt - fee)
                 holdings[t] = max(0.0, holdings.get(t, 0.0) - abs(sh))
                 fallback_cost[t] = max(0.0, fallback_cost.get(t, 0.0) - proc)
                 cum_net_invested -= proc
                 port_xirr_flows.append((tx_dt, proc))
-                bm_xirr_flows.append((tx_dt, proc))
+                var_bm_xirr_flows.append((tx_dt, proc))
                 if bm_p > 0:
-                    bm_units = max(0.0, bm_units - (proc / bm_p))
+                    var_bm_units = max(0.0, var_bm_units - (proc / bm_p))
             elif tt == "DIVIDEND":
                 net_div = max(0.0, abs(amt) - abs(tax))
                 cum_div += net_div
                 port_xirr_flows.append((tx_dt, net_div))
 
-        # STAP 3: Eind-van-dag waardering (voor grafiek en noemer van morgen)
         pv_eod = _value_holdings(d)
         prev_pv = pv_eod
         total_wealth_d = pv_eod + cum_div
@@ -460,24 +456,61 @@ def compute_historical_performance_and_benchmark(
         if cum_net_invested > 0 or total_wealth_d > 0:
             dates.append(d)
             port_vals.append(total_wealth_d)
-            bm_vals.append(bm_units * bm_p)
+            var_bm_vals.append(var_bm_units * bm_p)
             net_inlegs.append(cum_net_invested)
 
     if not dates:
         return None
 
+    # Standaard Vaste Wekelijkse DCA in Benchmark (zelfde start->eind & exact zelfde totaal netto inleg)
+    total_net_final = float(net_inlegs[-1])
+    first_active_d, last_active_d = dates[0], dates[-1]
+    weekly_days = pd.date_range(first_active_d, last_active_d, freq="W-MON")
+    if len(weekly_days) == 0:
+        weekly_days = pd.DatetimeIndex([first_active_d])
+    wk_set = set(weekly_days)
+    weekly_amt = total_net_final / len(weekly_days) if total_net_final > 0 else 0.0
+
+    const_units = 0.0
+    const_bm_vals = []
+    const_xirr_flows: list[tuple[date, float]] = []
+    for d in dates:
+        bm_p = float(bm_series.loc[d])
+        if d in wk_set and weekly_amt > 0 and bm_p > 0:
+            const_units += weekly_amt / bm_p
+            const_xirr_flows.append((d.date(), -weekly_amt))
+        const_bm_vals.append(const_units * bm_p)
+
     df_curve = pd.DataFrame({
         "Datum": dates,
         "Netto Inleg (€)": net_inlegs,
-        "DCA Benchmark (€)": bm_vals,
+        "Vaste Wekelijkse ETF (€)": const_bm_vals,
+        "ETF met Jouw Timing (€)": var_bm_vals,
         "Jouw Portefeuille (€)": port_vals,
     })
 
-    end_d = dates[-1].date()
+    end_d = last_active_d.date()
     port_brokerage_eur = max(0.0, float(port_vals[-1]) - cum_div)
+    port_final_eur = float(port_vals[-1])
+    const_bm_final_eur = float(const_bm_vals[-1])
+    var_bm_final_eur = float(var_bm_vals[-1])
+
     port_xirr_pct = solve_xirr_from_flows(port_xirr_flows + [(end_d, port_brokerage_eur)])
-    bm_xirr_pct = solve_xirr_from_flows(bm_xirr_flows + [(end_d, float(bm_vals[-1]))])
-    xirr_alpha_pct = round(port_xirr_pct - bm_xirr_pct, 2) if (port_xirr_pct is not None and bm_xirr_pct is not None) else None
+    const_bm_xirr_pct = solve_xirr_from_flows(const_xirr_flows + [(end_d, const_bm_final_eur)])
+    var_bm_xirr_pct = solve_xirr_from_flows(var_bm_xirr_flows + [(end_d, var_bm_final_eur)])
+
+    denom = total_net_final if total_net_final > 100 else 1.0
+    port_cum_pct = round(((port_final_eur - total_net_final) / denom) * 100.0, 2)
+    const_bm_cum_pct = round(((const_bm_final_eur - total_net_final) / denom) * 100.0, 2)
+    var_bm_cum_pct = round(((var_bm_final_eur - total_net_final) / denom) * 100.0, 2)
+
+    timing_eur = round(var_bm_final_eur - const_bm_final_eur, 0)
+    timing_pct = round(var_bm_cum_pct - const_bm_cum_pct, 2)
+    selection_eur = round(port_final_eur - var_bm_final_eur, 0)
+    selection_pct = round(port_cum_pct - var_bm_cum_pct, 2)
+    total_vs_const_eur = round(port_final_eur - const_bm_final_eur, 0)
+    total_vs_const_pct = round(port_cum_pct - const_bm_cum_pct, 2)
+    xirr_vs_const_pct = round(port_xirr_pct - const_bm_xirr_pct, 2) if (port_xirr_pct is not None and const_bm_xirr_pct is not None) else None
 
     r_arr = np.array(daily_twr_rets, dtype=float)
     if len(r_arr) >= 10:
@@ -497,32 +530,177 @@ def compute_historical_performance_and_benchmark(
     else:
         twr_total_pct = max_dd_pct = ann_vol = ann_ret = sharpe = sortino = 0.0
 
-    bm_window = bm_series.loc[dates[0]:dates[-1]]
+    bm_window = bm_series.loc[first_active_d:last_active_d]
     bm_twr_pct = ((float(bm_window.iloc[-1]) / float(bm_window.iloc[0])) - 1.0) * 100.0 if float(bm_window.iloc[0]) > 0 else 0.0
+    bm_peaks = bm_window.cummax()
+    bm_max_dd_pct = float(((bm_window - bm_peaks) / bm_peaks).min() * 100.0) if not bm_window.empty else -15.0
+    bm_rets = bm_window.pct_change().dropna()
+    bm_vol_pct = float(bm_rets.std(ddof=1) * math.sqrt(252) * 100.0) if len(bm_rets) > 10 else 15.0
 
     return {
         "df": df_curve,
+        "weekly_amt_eur": round(weekly_amt, 0),
+        "n_weeks": len(weekly_days),
         "port_brokerage_eur": round(port_brokerage_eur, 2),
         "cum_div_eur": round(cum_div, 2),
-        "port_final_eur": round(float(port_vals[-1]), 2),
-        "bm_final_eur": round(float(bm_vals[-1]), 2),
-        "diff_eur": round(float(port_vals[-1]) - float(bm_vals[-1]), 0),
-        "net_inleg_eur": round(float(net_inlegs[-1]), 2),
+        "port_final_eur": round(port_final_eur, 2),
+        "const_bm_final_eur": round(const_bm_final_eur, 2),
+        "var_bm_final_eur": round(var_bm_final_eur, 2),
+        "net_inleg_eur": round(total_net_final, 2),
+        "port_cum_pct": port_cum_pct,
+        "const_bm_cum_pct": const_bm_cum_pct,
+        "var_bm_cum_pct": var_bm_cum_pct,
+        "timing_eur": timing_eur,
+        "timing_pct": timing_pct,
+        "selection_eur": selection_eur,
+        "selection_pct": selection_pct,
+        "total_vs_const_eur": total_vs_const_eur,
+        "total_vs_const_pct": total_vs_const_pct,
         "port_xirr_pct": port_xirr_pct,
-        "bm_xirr_pct": bm_xirr_pct,
-        "xirr_alpha_pct": xirr_alpha_pct,
+        "const_bm_xirr_pct": const_bm_xirr_pct,
+        "var_bm_xirr_pct": var_bm_xirr_pct,
+        "xirr_vs_const_pct": xirr_vs_const_pct,
         "twr_total_pct": round(twr_total_pct, 2),
         "bm_twr_pct": round(bm_twr_pct, 2),
         "twr_alpha_pct": round(twr_total_pct - bm_twr_pct, 2),
         "max_drawdown_pct": round(max_dd_pct, 2),
+        "bm_max_dd_pct": round(bm_max_dd_pct, 2),
         "volatility_pct": round(ann_vol, 2),
+        "bm_vol_pct": round(bm_vol_pct, 2),
         "sharpe": round(sharpe, 2),
         "sortino": round(sortino, 2),
     }
 
 
 # =====================================================================
-# 4. LOOK-THROUGH ALLOCATIE, VALUTA-EXPOSURE & CORRELATIE-CLUSTERS
+# 4. PORTFOLIO RATING SCORECARD (0-10 + STERREN + PEER PERSPECTIEF)
+# =====================================================================
+def compute_portfolio_rating(
+    positions: list[dict],
+    bm_res: dict,
+    regions: dict,
+    sectors: dict,
+    clusters: list[dict],
+    dca_monthly: dict,
+    target_etf_pct: float = 25.0,
+    max_cap_pct: float = 10.0,
+) -> dict:
+    # 1. Rendement & Alpha (30%): jouw XIRR vs vaste wekelijkse ETF + langjarig wereldgemiddelde (8,5%)
+    xirr = bm_res.get("port_xirr_pct") or 0.0
+    xirr_alpha = bm_res.get("xirr_vs_const_pct") or 0.0
+    s_ret = 6.5
+    s_ret += max(-3.0, min(2.5, xirr_alpha * 0.65))
+    s_ret += max(-1.5, min(1.5, (xirr - 8.5) * 0.25))
+    s_ret = round(max(1.0, min(10.0, s_ret)), 1)
+
+    # 2. Risico-efficiëntie (20%): Sharpe + Max Drawdown t.o.v. benchmark
+    sharpe = float(bm_res.get("sharpe", 0.0))
+    dd_diff = abs(float(bm_res.get("max_drawdown_pct", -15.0))) - abs(float(bm_res.get("bm_max_dd_pct", -15.0)))
+    s_risk = 5.5
+    s_risk += 2.5 if sharpe >= 1.2 else 1.8 if sharpe >= 0.8 else 0.8 if sharpe >= 0.5 else -1.0
+    s_risk += 1.5 if dd_diff <= -2.0 else 0.8 if dd_diff <= 2.0 else -0.8 if dd_diff <= 6.0 else -2.0
+    s_risk = round(max(1.0, min(10.0, s_risk)), 1)
+
+    # 3. Timing & DCA-Discipline (15%): Timing-Alpha + regelmaat van inleggen
+    t_pct = float(bm_res.get("timing_pct", 0.0))
+    n_active_months = len(dca_monthly)
+    s_tim = 6.0
+    s_tim += 2.5 if t_pct >= 3.0 else 1.5 if t_pct >= 1.0 else 0.5 if t_pct >= 0.0 else -1.5
+    s_tim += 1.5 if n_active_months >= 12 else 0.8 if n_active_months >= 6 else 0.0
+    s_tim = round(max(1.0, min(10.0, s_tim)), 1)
+
+    # 4. Spreiding & Concentratie (20%): 10%-cap, Core-ETF balans, Look-Through HHI & correlatie-clusters
+    total_v = sum(p["Waarde (€)"] for p in positions) or 1.0
+    etf_pct = sum(p["Waarde (€)"] for p in positions if p["Type"] == "ETF") / total_v * 100.0
+    over_cap_n = sum(1 for p in positions if p["Type"] == "Aandeel" and p["Weging (%)"] > max_cap_pct)
+    sec_tot = sum(sectors.values()) or 1.0
+    sec_hhi = sum((v / sec_tot) ** 2 for v in sectors.values())
+    s_div = 9.0
+    s_div -= over_cap_n * 1.1
+    s_div -= min(2.0, abs(etf_pct - target_etf_pct) * 0.08)
+    s_div -= max(0.0, (sec_hhi - 0.22) * 10.0)
+    s_div -= min(2.0, len(clusters) * 0.35)
+    s_div = round(max(1.0, min(10.0, s_div)), 1)
+
+    # 5. Portefeuille-balans & Kwaliteit (15%): Beta-beheersing & aandeel winstgevende posities
+    beta_pos = [p for p in positions if p.get("Beta") is not None and p["Waarde (€)"] > 0]
+    w_beta = (sum(p["Beta"] * p["Waarde (€)"] for p in beta_pos) / sum(p["Waarde (€)"] for p in beta_pos)) if beta_pos else 1.0
+    win_share = sum(p["Waarde (€)"] for p in positions if p["Totaal P&L (€)"] > 0) / total_v
+    s_qual = 6.5
+    s_qual += 1.5 if (0.85 <= w_beta <= 1.18) else 0.5 if (0.70 <= w_beta <= 1.35) else -1.0
+    s_qual += 1.8 if win_share >= 0.70 else 1.0 if win_share >= 0.55 else -0.5
+    s_qual = round(max(1.0, min(10.0, s_qual)), 1)
+
+    total = round((s_ret * 0.30) + (s_risk * 0.20) + (s_tim * 0.15) + (s_div * 0.20) + (s_qual * 0.15), 1)
+    stars_n = max(1, min(5, int(round(total / 2.0))))
+    stars = "★" * stars_n + "☆" * (5 - stars_n)
+    verdict = (
+        "Uitstekend (Top-deciel)" if total >= 8.2
+        else "Sterk (Bovengemiddeld)" if total >= 7.2
+        else "Degelijk (Marktconform)" if total >= 6.0
+        else "Aandacht vereist"
+    )
+
+    bm_xirr = bm_res.get("const_bm_xirr_pct") or 0.0
+    dalbar_est = round(bm_xirr - 3.5, 1)
+    spiva_est = round(bm_xirr - 1.2, 1)
+
+    peer_rows = [
+        {
+            "Referentie / Peer": "🏆 Jouw Portefeuille (Actueel)",
+            "Rendement (p/jr)": f"{xirr:+.1f}%",
+            "Max Drawdown": f"{bm_res['max_drawdown_pct']:.1f}%",
+            "Sharpe": f"{sharpe:.2f}",
+            "Perspectief": f"Rapportcijfer {total}/10 ({verdict})",
+        },
+        {
+            "Referentie / Peer": "🌍 Standaard Vaste Wekelijkse ETF",
+            "Rendement (p/jr)": f"{bm_xirr:+.1f}%",
+            "Max Drawdown": f"{bm_res['bm_max_dd_pct']:.1f}%",
+            "Sharpe": "ca. 0.75",
+            "Perspectief": f"Jouw voorsprong: {xirr_alpha:+.1f}%/jr (incl. dip-timing)",
+        },
+        {
+            "Referentie / Peer": "👤 Gem. Particuliere Belegger (DALBAR)",
+            "Rendement (p/jr)": f"ca. {dalbar_est:+.1f}%",
+            "Max Drawdown": "Hoger door paniek",
+            "Sharpe": "ca. 0.35",
+            "Perspectief": "Blijft historisch ca. 3,5%/jr achter door emotionele timing",
+        },
+        {
+            "Referentie / Peer": "🏦 Actieve Aandelenfondsen (SPIVA)",
+            "Rendement (p/jr)": f"ca. {spiva_est:+.1f}%",
+            "Max Drawdown": "Marktconform",
+            "Sharpe": "ca. 0.55",
+            "Perspectief": ">85% van professionele fondsen verslaat de index niet na kosten",
+        },
+        {
+            "Referentie / Peer": "📚 MSCI World Historisch (50 jaar)",
+            "Rendement (p/jr)": "+8.5% / jr",
+            "Max Drawdown": "ca. -34% (crises)",
+            "Sharpe": "0.45 – 0.55",
+            "Perspectief": "Langjarig nominaal gemiddelde in EUR (volatiliteit ca. 15%/jr)",
+        },
+    ]
+
+    return {
+        "total": total,
+        "stars": stars,
+        "verdict": verdict,
+        "w_beta": round(w_beta, 2),
+        "pillars": {
+            "Rendement & Alpha (30%)": s_ret,
+            "Risico-efficiëntie (20%)": s_risk,
+            "Timing & DCA-Discipline (15%)": s_tim,
+            "Spreiding & Concentratie (20%)": s_div,
+            "Balans & Kwaliteit (15%)": s_qual,
+        },
+        "peers": peer_rows,
+    }
+
+
+# =====================================================================
+# 5. LOOK-THROUGH ALLOCATIE, VALUTA-EXPOSURE & CORRELATIE-CLUSTERS
 # =====================================================================
 def compute_lookthrough_allocations(positions: list[dict]) -> tuple[dict, dict, dict]:
     regions, sectors, currencies = {}, {}, {}
@@ -578,7 +756,7 @@ def compute_correlation_clusters(hist_eur_df: pd.DataFrame, top_tickers: list[st
 
 
 # =====================================================================
-# 5. WEKELIJKSE DCA- & HERBALANCERINGS-ASSISTENT
+# 6. WEKELIJKSE DCA- & HERBALANCERINGS-ASSISTENT
 # =====================================================================
 def compute_dca_plan(
     positions: list[dict],
@@ -634,13 +812,16 @@ def compute_dca_plan(
 
 
 # =====================================================================
-# 6. QUALITY SCORECARD (4 PIJLERS) & REVERSE-DCF
+# 7. EERLIJKE QUALITY SCORECARD (GEEN KUNSTMATIGE 5.0) & REVERSE-DCF
 # =====================================================================
 def compute_quality_scorecard(fund: dict) -> dict:
     m = fund.get("metrics", {})
 
     def _val(k):
         return m.get(k, (None, "N/A"))[0]
+
+    coverage_count = sum(1 for v, _ in m.values() if v is not None)
+    coverage_total = len(m)
 
     p_prof, p_prof_n = 0.0, 0
     roic, fcf_m, margin = _val("roic"), _val("fcf_margin"), _val("margin")
@@ -653,7 +834,7 @@ def compute_quality_scorecard(fund: dict) -> dict:
     if margin is not None:
         p_prof += 9.5 if margin >= 20 else 7.5 if margin >= 12 else 5.0 if margin >= 5 else 2.5
         p_prof_n += 1
-    score_prof = round(p_prof / p_prof_n, 1) if p_prof_n else 5.0
+    score_prof = round(p_prof / p_prof_n, 1) if p_prof_n else None
 
     p_bal, p_bal_n = 0.0, 0
     nd_eb, ic, cr = _val("net_debt_ebitda"), _val("interest_coverage"), _val("cr")
@@ -666,14 +847,14 @@ def compute_quality_scorecard(fund: dict) -> dict:
     if cr is not None:
         p_bal += 9.0 if cr >= 1.5 else 6.5 if cr >= 1.0 else 3.0
         p_bal_n += 1
-    score_bal = round(p_bal / p_bal_n, 1) if p_bal_n else 5.0
+    score_bal = round(p_bal / p_bal_n, 1) if p_bal_n else None
 
     p_gro, p_gro_n = 0.0, 0
     for g in (fund.get("rev_cagr_3y"), fund.get("fcf_cagr_3y"), fund.get("eps_next_5y")):
         if g is not None:
             p_gro += 10.0 if g >= 18 else 8.0 if g >= 10 else 6.0 if g >= 4 else 3.0
             p_gro_n += 1
-    score_gro = round(p_gro / p_gro_n, 1) if p_gro_n else 5.0
+    score_gro = round(p_gro / p_gro_n, 1) if p_gro_n else None
 
     p_val, p_val_n = 0.0, 0
     fy, fpe = _val("fcf_yield"), _val("forward_pe") or _val("pe")
@@ -683,11 +864,21 @@ def compute_quality_scorecard(fund: dict) -> dict:
     if fpe is not None and fpe > 0:
         p_val += 9.5 if fpe <= 15 else 7.5 if fpe <= 24 else 5.5 if fpe <= 35 else 3.0
         p_val_n += 1
-    score_val = round(p_val / p_val_n, 1) if p_val_n else 5.0
+    score_val = round(p_val / p_val_n, 1) if p_val_n else None
 
-    total = round((score_prof * 0.35) + (score_bal * 0.20) + (score_gro * 0.25) + (score_val * 0.20), 1)
+    weighted = [
+        (score_prof, 0.35),
+        (score_bal, 0.20),
+        (score_gro, 0.25),
+        (score_val, 0.20),
+    ]
+    avail = [(s, w) for s, w in weighted if s is not None]
+    total = round(sum(s * w for s, w in avail) / sum(w for _, w in avail), 1) if avail else 5.0
+
     return {
         "total": total,
+        "coverage_count": coverage_count,
+        "coverage_total": coverage_total,
         "pillars": {
             "Winstgevendheid & Moat": score_prof,
             "Balans & Veiligheid": score_bal,
